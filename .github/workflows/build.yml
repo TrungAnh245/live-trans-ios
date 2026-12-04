@@ -1,0 +1,26 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Unit tests
+        run: |
+          xcodebuild test -project LiveCaption.xcodeproj -scheme LiveCaption \
+            -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO | tail -40
+      - name: Build unsigned device app
+        run: |
+          xcodebuild build -project LiveCaption.xcodeproj -scheme LiveCaption \
+            -sdk iphoneos -configuration Release -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Package IPA
+        run: |
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/LiveCaption.app Payload/
+          zip -qr LiveCaption-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveCaption-unsigned
+          path: LiveCaption-unsigned.ipa
