@@ -11,12 +11,21 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys,re
+          d=json.load(sys.stdin)['devices']
+          c=[(k,x) for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')]
+          c.sort(key=lambda t:[int(n) for n in re.findall(r'[0-9]+',t[0].split('iOS')[-1])])
+          print(c[-1][1]['udid'] if c else '')")
+          echo "Simulator: $SIM_ID"
+          if [ -z "$SIM_ID" ]; then echo "::error::No iPhone simulator available on this runner"; xcrun simctl list devices available | head -40; exit 1; fi
           xcodebuild test -project LiveCaption.xcodeproj -scheme LiveCaption \
-            -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log | tail -60
+            -destination "id=$SIM_ID" CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log | tail -60
       - name: Report test problems
         if: failure()
         shell: bash
         run: |
+          [ -f test.log ] || exit 0
           grep -E "error:|XCTAssert|Unable to find|failed" test.log | sort -u | head -40 | while IFS= read -r l; do echo "::error::$l"; done
       - name: Build unsigned device app
         shell: bash
