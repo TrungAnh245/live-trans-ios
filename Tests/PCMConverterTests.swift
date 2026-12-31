@@ -33,11 +33,16 @@ final class PCMConverterTests: XCTestCase {
         XCTAssertNil(PCMConverter().convert(pcm: empty))
     }
 
+    /// The resampler holds back a short tail (its latency) and releases it on the next call,
+    /// so a stream is checked over consecutive chunks: steady state is exact, total loses only the latency.
     func test_convert_44k1Stereo_yields16kMono() {
-        let data = PCMConverter().convert(makeSineBuffer(seconds: 1, rate: 44100, channels: 2))
-        XCTAssertNotNil(data)
-        XCTAssertEqual(Double(data!.count), 32000, accuracy: 640)
-        let nonZero = data!.contains { $0 != 0 }
-        XCTAssertTrue(nonZero)
+        let converter = PCMConverter()
+        let first = converter.convert(makeSineBuffer(seconds: 1, rate: 44100, channels: 2))
+        let second = converter.convert(makeSineBuffer(seconds: 1, rate: 44100, channels: 2))
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        XCTAssertEqual(Double(second!.count), 32000, accuracy: 640)
+        XCTAssertEqual(Double(first!.count + second!.count), 64000, accuracy: 3200)
+        XCTAssertTrue(first!.contains { $0 != 0 })
     }
 }
