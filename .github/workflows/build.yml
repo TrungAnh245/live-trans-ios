@@ -8,14 +8,28 @@ jobs:
       - run: brew install xcodegen
       - run: xcodegen generate
       - name: Unit tests
+        shell: bash
         run: |
+          set -o pipefail
           xcodebuild test -project LiveCaption.xcodeproj -scheme LiveCaption \
-            -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO | tail -40
-      - name: Build unsigned device app
+            -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log | tail -60
+      - name: Report test problems
+        if: failure()
+        shell: bash
         run: |
+          grep -E "error:|XCTAssert|Unable to find|failed" test.log | sort -u | head -40 | while IFS= read -r l; do echo "::error::$l"; done
+      - name: Build unsigned device app
+        shell: bash
+        run: |
+          set -o pipefail
           xcodebuild build -project LiveCaption.xcodeproj -scheme LiveCaption \
             -sdk iphoneos -configuration Release -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee build.log | tail -40
+      - name: Report build problems
+        if: failure()
+        shell: bash
+        run: |
+          [ -f build.log ] && grep -E "error:" build.log | sort -u | head -40 | while IFS= read -r l; do echo "::error::$l"; done || true
       - name: Package IPA
         run: |
           mkdir Payload && cp -R build/Build/Products/Release-iphoneos/LiveCaption.app Payload/
