@@ -21,6 +21,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: LiveCaption
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         NSSpeechRecognitionUsageDescription: Recognise speech from the video you are watching.
         UIBackgroundModes: [audio]
@@ -41,6 +43,8 @@ targets:
       path: BroadcastExt/Info.plist
       properties:
         CFBundleDisplayName: LiveCaption Broadcast
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler

@@ -1,5 +1,7 @@
 name: build
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-latest
@@ -33,6 +35,7 @@ jobs:
           set -o pipefail
           xcodebuild build -project LiveCaption.xcodeproj -scheme LiveCaption \
             -sdk iphoneos -configuration Release -derivedDataPath build \
+            MARKETING_VERSION=0.1.${{ github.run_number }} CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 2>&1 | tee build.log | tail -40
       - name: Report build problems
         if: failure()
@@ -47,3 +50,16 @@ jobs:
         with:
           name: LiveCaption-unsigned
           path: LiveCaption-unsigned.ipa
+      - name: Publish release and SideStore source
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="0.1.${{ github.run_number }}"
+          cp LiveCaption-unsigned.ipa LiveCaption.ipa
+          SIZE=$(stat -f%z LiveCaption.ipa)
+          python3 scripts/make_source.py "$VERSION" "${{ github.run_number }}" "$SIZE" > apps.json
+          gh release create "v$VERSION" LiveCaption.ipa apps.json --latest \
+            --title "LiveCaption $VERSION" --notes "Automated build from ${{ github.sha }}"
