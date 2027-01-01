@@ -173,29 +173,18 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheet(pipeline: pipeline, source: $source, target: $target, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
         }
+        // Only used to download a missing translation pack; translating itself runs in Pipeline.
+        .onChange(of: pipeline.needsTranslationDownload) { _, needed in
+            config = needed
+                ? TranslationSession.Configuration(source: source.translationLanguage, target: target.translationLanguage)
+                : nil
+        }
         .translationTask(config) { session in
-            let stream = pipeline.makeTranslationStream()
-            let availability = await LanguageAvailability().status(from: source.translationLanguage, to: target.translationLanguage)
-            switch availability {
-            case .installed: pipeline.translationInfo = "gói dịch đã cài"
-            case .supported: pipeline.translationInfo = "gói dịch chưa tải, đang chờ tải…"
-            case .unsupported: pipeline.translationInfo = "cặp ngôn ngữ này máy không hỗ trợ dịch"
-            @unknown default: pipeline.translationInfo = "không rõ trạng thái gói dịch"
-            }
             do {
                 try await session.prepareTranslation()
-                pipeline.translationInfo = "sẵn sàng"
+                pipeline.translationPackReady()
             } catch {
-                pipeline.translationInfo = "chuẩn bị lỗi: \(error.localizedDescription)"
-            }
-            for await text in stream {
-                do {
-                    let response = try await session.translate(text)
-                    pipeline.setTranslated(response.targetText, for: text)
-                    pipeline.translationInfo = "đang dịch"
-                } catch {
-                    pipeline.translationInfo = "dịch lỗi: \(error.localizedDescription)"
-                }
+                pipeline.translationPackFailed(error.localizedDescription)
             }
         }
     }
@@ -229,7 +218,6 @@ struct ContentView: View {
             message = "Ngôn ngữ âm thanh và ngôn ngữ dịch phải khác nhau"
             return
         }
-        config = TranslationSession.Configuration(source: pair.source.translationLanguage, target: pair.target.translationLanguage)
         Task {
             await pipeline.start(pair: pair)
             if pipeline.status == .listening { launcher.present() }

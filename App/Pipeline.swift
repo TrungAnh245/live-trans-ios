@@ -1,6 +1,7 @@
 import AVFoundation
 import Observation
 import Speech
+import Translation
 
 /// Thread-safe counters for incoming audio: how many chunks, and how loud the latest one was.
 final class AudioMeter: @unchecked Sendable {
@@ -96,8 +97,13 @@ final class Pipeline {
     var translationInfo = "chưa bắt đầu"
     var translationsRequested = 0
     var translationsDone = 0
+    /// True while the translation language pack has to be downloaded; the view then shows the system download sheet.
+    var needsTranslationDownload = false
 
     @ObservationIgnored private var translationContinuation: AsyncStream<String>.Continuation?
+    @ObservationIgnored private var translateTask: Task<Void, Never>?
+    @ObservationIgnored private var translationPendingSince: Date?
+    @ObservationIgnored private var currentPair: LanguagePair?
 
     @ObservationIgnored private let receiver = AudioReceiver()
     @ObservationIgnored private let meter = AudioMeter()
@@ -110,13 +116,57 @@ final class Pipeline {
     @ObservationIgnored private var lastChunkCount = 0
     @ObservationIgnored private var lastChunkChangeAt = Date.distantPast
 
-    /// A fresh stream of texts to translate for one run of the SwiftUI translationTask.
-    /// A stream dies when its consuming task is cancelled, so each run needs its own.
-    func makeTranslationStream() -> AsyncStream<String> {
+    /// Picks how to translate: directly if the language pack is installed, otherwise ask the view to download it first.
+    private func setUpTranslation(pair: LanguagePair) async {
+        let status = await LanguageAvailability().status(from: pair.source.translationLanguage, to: pair.target.translationLanguage)
+        guard self.status != .idle else { return }
+        switch status {
+        case .installed:
+            startTranslating(pair: pair)
+        case .supported:
+            translationInfo = "gói dịch chưa tải, đang mở hộp thoại tải…"
+            needsTranslationDownload = true
+        case .unsupported:
+            translationInfo = "cặp ngôn ngữ này máy không hỗ trợ dịch"
+        @unknown default:
+            translationInfo = "không rõ trạng thái gói dịch"
+        }
+    }
+
+    /// Called by the view after the system finished downloading the translation pack.
+    func translationPackReady() {
+        needsTranslationDownload = false
+        if let pair = currentPair, status != .idle { startTranslating(pair: pair) }
+    }
+
+    func translationPackFailed(_ message: String) {
+        needsTranslationDownload = false
+        translationInfo = "tải gói dịch lỗi: \(message)"
+    }
+
+    /// Owns the translation session itself (not tied to a view), and translates texts one at a time, newest first.
+    private func startTranslating(pair: LanguagePair) {
+        translateTask?.cancel()
         translationContinuation?.finish()
+        let session = TranslationSession(installedSource: pair.source.translationLanguage, target: pair.target.translationLanguage)
         let (stream, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
         translationContinuation = continuation
-        return stream
+        translationInfo = "sẵn sàng"
+        translateTask = Task { [weak self] in
+            for await text in stream {
+                guard let self else { return }
+                self.translationPendingSince = .now
+                do {
+                    let response = try await session.translate(text)
+                    self.translationPendingSince = nil
+                    self.setTranslated(response.targetText)
+                    self.translationInfo = "đang dịch"
+                } catch {
+                    self.translationPendingSince = nil
+                    self.translationInfo = "dịch lỗi: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     func start(pair: LanguagePair) async {
@@ -170,6 +220,8 @@ final class Pipeline {
             lastChunkChangeAt = .now
             startTicking()
             status = .listening
+            currentPair = pair
+            await setUpTranslation(pair: pair)
         } catch {
             stop()
             status = .error(error.localizedDescription)
@@ -185,6 +237,13 @@ final class Pipeline {
         resultsTask = nil
         tickTask?.cancel()
         tickTask = nil
+        translateTask?.cancel()
+        translateTask = nil
+        translationContinuation?.finish()
+        translationContinuation = nil
+        translationPendingSince = nil
+        needsTranslationDownload = false
+        currentPair = nil
         if let analyzer {
             Task { await analyzer.cancelAndFinishNow() }
         }
@@ -197,7 +256,7 @@ final class Pipeline {
         status = .idle
     }
 
-    func setTranslated(_ text: String, for source: String) {
+    private func setTranslated(_ text: String) {
         guard status == .listening else { return }
         translationsDone += 1
         translatedText = text
@@ -230,6 +289,9 @@ final class Pipeline {
                 self.stats.chunks = s.chunks
                 self.stats.dropped = s.dropped
                 self.audioPeak = m.peak
+                if let since = self.translationPendingSince, Date().timeIntervalSince(since) > 5 {
+                    self.translationInfo = "bộ dịch không trả lời (\(Int(Date().timeIntervalSince(since))) giây)"
+                }
                 let now = Date()
                 if s.chunks != self.lastChunkCount {
                     self.lastChunkCount = s.chunks

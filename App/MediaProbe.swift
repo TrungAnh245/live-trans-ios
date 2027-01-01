@@ -19,19 +19,30 @@ let mediaProbeScript = #"""
   }
   function bump(k) { if (k !== "other" && k !== "none") stats.net[k] = (stats.net[k] || 0) + 1; }
 
+  // On iPhone only the Managed* classes are exposed, and they inherit these methods from
+  // hidden base prototypes, so find the prototype that really owns the method and patch that.
+  function owner(C, name) {
+    var p = C && C.prototype;
+    while (p && !Object.prototype.hasOwnProperty.call(p, name)) p = Object.getPrototypeOf(p);
+    return p;
+  }
   function hookSource(C) {
-    if (!C || !C.prototype || !C.prototype.hasOwnProperty("addSourceBuffer")) return;
-    var orig = C.prototype.addSourceBuffer;
-    C.prototype.addSourceBuffer = function (mime) {
+    var proto = owner(C, "addSourceBuffer");
+    if (!proto || proto.__lcSourceHooked) return;
+    proto.__lcSourceHooked = true;
+    var orig = proto.addSourceBuffer;
+    proto.addSourceBuffer = function (mime) {
       var sb = orig.apply(this, arguments);
       try { sb.__lcMime = String(mime); if (!stats.mse[sb.__lcMime]) stats.mse[sb.__lcMime] = { bytes: 0, appends: 0 }; } catch (e) {}
       return sb;
     };
   }
   function hookBuffer(C) {
-    if (!C || !C.prototype || !C.prototype.hasOwnProperty("appendBuffer")) return;
-    var orig = C.prototype.appendBuffer;
-    C.prototype.appendBuffer = function (data) {
+    var proto = owner(C, "appendBuffer");
+    if (!proto || proto.__lcBufferHooked) return;
+    proto.__lcBufferHooked = true;
+    var orig = proto.appendBuffer;
+    proto.appendBuffer = function (data) {
       try {
         var m = this.__lcMime || "unknown";
         var s = stats.mse[m] || (stats.mse[m] = { bytes: 0, appends: 0 });
@@ -72,6 +83,8 @@ let mediaProbeScript = #"""
       }
       stats.media = list;
       stats.api = { mse: !!window.MediaSource, mms: !!window.ManagedMediaSource };
+      stats.hooks = { source: !!(owner(window.ManagedMediaSource || window.MediaSource, "addSourceBuffer") || {}).__lcSourceHooked,
+                      buffer: !!(owner(window.ManagedSourceBuffer || window.SourceBuffer, "appendBuffer") || {}).__lcBufferHooked };
       window.webkit.messageHandlers.lcProbe.postMessage(JSON.stringify(stats));
     } catch (e) {}
   }
@@ -111,6 +124,9 @@ func probeSummaryLines(fromJSON json: String) -> [String] {
     }
     if let api = root["api"] as? [String: Bool] {
         lines.append("API: MediaSource \(api["mse"] == true ? "có" : "không"), ManagedMediaSource \(api["mms"] == true ? "có" : "không")")
+    }
+    if let hooks = root["hooks"] as? [String: Bool] {
+        lines.append("Móc: addSourceBuffer \(hooks["source"] == true ? "có" : "không"), appendBuffer \(hooks["buffer"] == true ? "có" : "không")")
     }
     return lines
 }
