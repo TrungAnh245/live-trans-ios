@@ -23,6 +23,12 @@ enum TargetLanguage: CaseIterable, Sendable {
     }
 }
 
+/// What the caption bar shows: the heard text only for English audio; other languages show the translation alone.
+func visibleCaption(original: String, translated: String, source: SourceLanguage) -> (original: String?, translated: String?) {
+    let o = source == .english && !original.isEmpty ? original : nil
+    return (o, translated.isEmpty ? nil : translated)
+}
+
 enum LanguageError: Error, Equatable {
     case sameLanguage
 }

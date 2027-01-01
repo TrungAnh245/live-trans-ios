@@ -16,11 +16,13 @@ func logServerURL(from text: String) -> URL? {
 final class RemoteLog: @unchecked Sendable {
     static let shared = RemoteLog()
     static let addressKey = "logServer"
+    static let enabledKey = "logEnabled"
     static let defaultPort = 48650
 
     private let lock = NSLock()
     private var lines: [String] = []
     private var url: URL?
+    private var enabled = false
     private let formatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -30,6 +32,7 @@ final class RemoteLog: @unchecked Sendable {
 
     private init() {
         url = logServerURL(from: UserDefaults.standard.string(forKey: Self.addressKey) ?? "")
+        enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         Task.detached { [weak self] in
             while true {
                 try? await Task.sleep(for: .seconds(1))
@@ -43,9 +46,14 @@ final class RemoteLog: @unchecked Sendable {
         lock.lock(); url = u; if u == nil { lines = [] }; lock.unlock()
     }
 
+    /// Lines are kept only while this is on; lines already kept are still sent after it goes off.
+    func setEnabled(_ on: Bool) {
+        lock.lock(); enabled = on; lock.unlock()
+    }
+
     func log(_ text: String) {
         lock.lock(); defer { lock.unlock() }
-        guard url != nil else { return }
+        guard enabled, url != nil else { return }
         lines.append(formatter.string(from: Date()) + " " + text)
         if lines.count > 3000 { lines.removeFirst(lines.count - 3000) }
     }

@@ -24,3 +24,25 @@ final class LanguagesTests: XCTestCase {
         XCTAssertEqual(TargetLanguage.allCases, [.english, .vietnamese])
     }
 }
+
+final class VisibleCaptionTests: XCTestCase {
+    func test_englishAudio_showsHeardTextAndTranslation() {
+        let c = visibleCaption(original: "Hello", translated: "Xin chào", source: .english)
+        XCTAssertEqual(c.original, "Hello")
+        XCTAssertEqual(c.translated, "Xin chào")
+    }
+
+    func test_otherAudio_showsTranslationOnly() {
+        for source in [SourceLanguage.japanese, .chinese] {
+            let c = visibleCaption(original: "こんにちは", translated: "Xin chào", source: source)
+            XCTAssertNil(c.original)
+            XCTAssertEqual(c.translated, "Xin chào")
+        }
+    }
+
+    func test_otherAudioBeforeTranslationArrives_showsNothing() {
+        let c = visibleCaption(original: "こんにちは", translated: "", source: .japanese)
+        XCTAssertNil(c.original)
+        XCTAssertNil(c.translated)
+    }
+}

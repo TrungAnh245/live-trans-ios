@@ -48,18 +48,21 @@ struct CaptionBar: View {
     }
 
     var body: some View {
-        if pipeline.status != .idle, hint != nil || !pipeline.originalText.isEmpty {
+        let caption = visibleCaption(original: pipeline.originalText, translated: pipeline.translatedText, source: pipeline.sourceLanguage)
+        if pipeline.status != .idle, hint != nil || caption.original != nil || caption.translated != nil {
             VStack(spacing: 4) {
                 if let hint {
                     Text(hint).font(.footnote).foregroundStyle(.white.opacity(0.8))
                 } else {
-                    Text(pipeline.originalText)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(2)
-                        .truncationMode(.head)
-                    if !pipeline.translatedText.isEmpty {
-                        Text(pipeline.translatedText)
+                    if let original = caption.original {
+                        Text(original)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(2)
+                            .truncationMode(.head)
+                    }
+                    if let translated = caption.translated {
+                        Text(translated)
                             .font(.title3.bold())
                             .foregroundStyle(.white)
                             .lineLimit(3)
@@ -144,6 +147,8 @@ struct SettingsSheet: View {
                 }
 
                 Section("Gửi log về máy tính") {
+                    Toggle("Gửi log", isOn: $logEnabled)
+                        .onChange(of: logEnabled) { _, on in RemoteLog.shared.setEnabled(on) }
                     TextField("Địa chỉ máy chủ log, ví dụ 100.x.x.x:48650", text: $logServer)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -154,7 +159,7 @@ struct SettingsSheet: View {
                         Task { logResult = await RemoteLog.shared.test(address: logServer) }
                     }
                     if let logResult { Text(logResult).font(.footnote) }
-                    Text("Để trống là tắt. Log gồm địa chỉ trang đang xem và chữ nhận dạng được.")
+                    Text("Chỉ những gì xảy ra trong lúc bật mới được gửi. Log gồm địa chỉ trang đang xem và chữ nhận dạng được.")
                         .font(.footnote)
                 }
 
@@ -181,6 +186,7 @@ struct SettingsSheet: View {
     }
 
     @AppStorage(RemoteLog.addressKey) private var logServer = ""
+    @AppStorage(RemoteLog.enabledKey) private var logEnabled = false
     @State private var logResult: String?
 
     private var statusText: String {

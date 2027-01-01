@@ -165,6 +165,8 @@ final class Pipeline {
 
     /// Page-audio mode.
     var audioSource: AudioSource = .page
+    /// Language of the audio in the current run; decides whether the heard text is shown.
+    var sourceLanguage: SourceLanguage = .english
     var pageFragments = 0
     var pageInfo = "chưa có dữ liệu"
     var cueCount = 0
@@ -275,6 +277,7 @@ final class Pipeline {
     func start(pair: LanguagePair, audioSource: AudioSource) async {
         stop()
         self.audioSource = audioSource
+        sourceLanguage = pair.source
         status = .preparing
         do {
             guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: pair.source.locale) else {
