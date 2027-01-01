@@ -79,6 +79,7 @@ struct SettingsSheet: View {
     @Binding var source: SourceLanguage
     @Binding var target: TargetLanguage
     let launcher: BroadcastLauncher
+    let probe: MediaProbe
     let message: String?
     let start: () -> Void
     let stop: () -> Void
@@ -119,6 +120,20 @@ struct SettingsSheet: View {
                         .font(.footnote.monospacedDigit())
                     if let message { Text(message).foregroundStyle(.red) }
                 }
+
+                Section("Chẩn đoán trang web") {
+                    if probe.frames.isEmpty {
+                        Text("Chưa thấy video nào. Phát video trên trang rồi mở lại bảng này.").font(.footnote)
+                    }
+                    ForEach(probe.frames.keys.sorted(), id: \.self) { frame in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(frame).font(.footnote.bold())
+                            ForEach(probe.frames[frame] ?? [], id: \.self) { line in
+                                Text(line).font(.caption.monospacedDigit())
+                            }
+                        }
+                    }
+                }
             }
             .navigationTitle("LiveCaption")
             .navigationBarTitleDisplayMode(.inline)
@@ -156,7 +171,7 @@ struct ContentView: View {
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(pipeline: pipeline, source: $source, target: $target, launcher: launcher, message: message, start: start, stop: stop)
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
         }
         .translationTask(config) { session in
             let stream = pipeline.makeTranslationStream()

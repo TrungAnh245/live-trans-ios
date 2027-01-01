@@ -25,6 +25,7 @@ final class WebModel: NSObject, WKNavigationDelegate {
     static let home = "https://m.youtube.com"
 
     @ObservationIgnored let webView: WKWebView
+    let probe = MediaProbe()
     var addressText = WebModel.home
     var canGoBack = false
     var canGoForward = false
@@ -35,6 +36,7 @@ final class WebModel: NSObject, WKNavigationDelegate {
         // Keep video inside the page: the native fullscreen player would cover the captions.
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        probe.install(in: config.userContentController)
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         webView.navigationDelegate = self
@@ -55,7 +57,10 @@ final class WebModel: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { sync() }
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { sync() }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        probe.reset()
+        sync()
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { sync() }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { sync() }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { sync() }

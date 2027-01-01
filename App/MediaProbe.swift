@@ -1,0 +1,140 @@
+import Foundation
+import Observation
+import WebKit
+
+/// Script injected into every frame before the page's own code runs. It does not change playback:
+/// it only counts how the page feeds media to the player and reports that to the app.
+let mediaProbeScript = #"""
+(function () {
+  if (window.__lcProbe) return;
+  window.__lcProbe = true;
+  var stats = { frame: location.hostname || "(trống)", mse: {}, net: {}, media: [] };
+
+  function kind(url) {
+    if (!url) return "none";
+    if (url.indexOf("blob:") === 0) return "blob";
+    var u = url.split("?")[0].split("#")[0].toLowerCase();
+    var m = u.match(/\.(m3u8|mpd|ts|m4s|m4a|m4v|mp4|webm|aac|mp3)$/);
+    return m ? m[1] : "other";
+  }
+  function bump(k) { if (k !== "other" && k !== "none") stats.net[k] = (stats.net[k] || 0) + 1; }
+
+  function hookSource(C) {
+    if (!C || !C.prototype || !C.prototype.hasOwnProperty("addSourceBuffer")) return;
+    var orig = C.prototype.addSourceBuffer;
+    C.prototype.addSourceBuffer = function (mime) {
+      var sb = orig.apply(this, arguments);
+      try { sb.__lcMime = String(mime); if (!stats.mse[sb.__lcMime]) stats.mse[sb.__lcMime] = { bytes: 0, appends: 0 }; } catch (e) {}
+      return sb;
+    };
+  }
+  function hookBuffer(C) {
+    if (!C || !C.prototype || !C.prototype.hasOwnProperty("appendBuffer")) return;
+    var orig = C.prototype.appendBuffer;
+    C.prototype.appendBuffer = function (data) {
+      try {
+        var m = this.__lcMime || "unknown";
+        var s = stats.mse[m] || (stats.mse[m] = { bytes: 0, appends: 0 });
+        s.bytes += (data && data.byteLength) || 0;
+        s.appends += 1;
+      } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+  }
+  hookSource(window.MediaSource);
+  hookSource(window.ManagedMediaSource);
+  hookBuffer(window.SourceBuffer);
+  hookBuffer(window.ManagedSourceBuffer);
+
+  if (window.fetch) {
+    var origFetch = window.fetch;
+    window.fetch = function (input) {
+      try { bump(kind(typeof input === "string" ? input : (input && input.url) || "")); } catch (e) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    try { bump(kind(String(url))); } catch (e) {}
+    return origOpen.apply(this, arguments);
+  };
+
+  function report() {
+    try {
+      var list = [];
+      var els = document.querySelectorAll("video,audio");
+      for (var i = 0; i < els.length && i < 6; i++) {
+        var el = els[i];
+        var src = el.currentSrc || el.src || "";
+        var host = "";
+        try { host = src && src.indexOf("blob:") !== 0 ? new URL(src, location.href).hostname : ""; } catch (e) {}
+        list.push({ tag: el.tagName.toLowerCase(), kind: kind(src), host: host, paused: !!el.paused, t: Math.floor(el.currentTime || 0) });
+      }
+      stats.media = list;
+      stats.api = { mse: !!window.MediaSource, mms: !!window.ManagedMediaSource };
+      window.webkit.messageHandlers.lcProbe.postMessage(JSON.stringify(stats));
+    } catch (e) {}
+  }
+  setInterval(report, 2000);
+})();
+"""#
+
+/// Turns one frame's probe report (JSON) into lines for the diagnostics section.
+func probeSummaryLines(fromJSON json: String) -> [String] {
+    guard let data = json.data(using: .utf8),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+    var lines: [String] = []
+    let media = root["media"] as? [[String: Any]] ?? []
+    for m in media {
+        let kind = m["kind"] as? String ?? "?"
+        let how: String
+        switch kind {
+        case "blob": how = "nạp qua JavaScript (MSE)"
+        case "m3u8": how = "HLS gốc của iOS"
+        case "mp4", "m4v", "m4a", "mp3", "aac", "webm": how = "file \(kind) trực tiếp"
+        case "none": how = "chưa có nguồn"
+        default: how = "nguồn khác"
+        }
+        let host = (m["host"] as? String).flatMap { $0.isEmpty ? nil : " từ \($0)" } ?? ""
+        let state = (m["paused"] as? Bool ?? true) ? "dừng" : "đang phát"
+        lines.append("\(m["tag"] as? String ?? "video"): \(how)\(host), \(state), giây \(m["t"] as? Int ?? 0)")
+    }
+    let mse = root["mse"] as? [String: [String: Any]] ?? [:]
+    for mime in mse.keys.sorted() {
+        let bytes = mse[mime]?["bytes"] as? Int ?? 0
+        let appends = mse[mime]?["appends"] as? Int ?? 0
+        lines.append("MSE \(mime): \(bytes / 1024) KB, \(appends) lần nạp")
+    }
+    let net = root["net"] as? [String: Int] ?? [:]
+    if !net.isEmpty {
+        lines.append("Tải qua JavaScript: " + net.keys.sorted().map { "\($0)×\(net[$0] ?? 0)" }.joined(separator: ", "))
+    }
+    if let api = root["api"] as? [String: Bool] {
+        lines.append("API: MediaSource \(api["mse"] == true ? "có" : "không"), ManagedMediaSource \(api["mms"] == true ? "có" : "không")")
+    }
+    return lines
+}
+
+/// Collects probe reports from every frame of the current page.
+@MainActor
+@Observable
+final class MediaProbe: NSObject, WKScriptMessageHandler {
+    /// Frame host name -> summary lines, only for frames that have media or MSE activity.
+    var frames: [String: [String]] = [:]
+
+    func install(in controller: WKUserContentController) {
+        controller.addUserScript(WKUserScript(source: mediaProbeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        controller.add(self, contentWorld: .page, name: "lcProbe")
+    }
+
+    func reset() { frames = [:] }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let json = message.body as? String,
+              let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let frame = root["frame"] as? String ?? "?"
+        let hasMedia = !((root["media"] as? [Any]) ?? []).isEmpty || !((root["mse"] as? [String: Any]) ?? [:]).isEmpty
+        if hasMedia { frames[frame] = probeSummaryLines(fromJSON: json) }
+    }
+}
