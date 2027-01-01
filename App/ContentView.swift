@@ -202,7 +202,7 @@ struct SettingsSheet: View {
 
 struct ContentView: View {
     @State private var pipeline = Pipeline()
-    @State private var web = WebModel()
+    @State private var browser = Browser()
     @State private var direct = DirectAudio()
     @State private var source: SourceLanguage = .english
     @State private var target: TargetLanguage = .vietnamese
@@ -211,32 +211,35 @@ struct ContentView: View {
     @State private var config: TranslationSession.Configuration?
     @State private var message: String?
     @State private var showSettings = true
+    @State private var showTabs = false
+    @State private var pagesKind: PagesKind?
+    @FocusState private var addressFocused: Bool
 
     var body: some View {
+        let tab = browser.current
         VStack(spacing: 0) {
-            addressBar
-            WebView(model: web)
+            addressBar(tab)
+            if tab.loading {
+                ProgressView(value: tab.progress).progressViewStyle(.linear).frame(height: 2)
+            }
+            WebView(model: tab)
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
         .onAppear {
-            web.audio.sink = { file, offset, key in
-                guard pipeline.acceptsPageAudio else { return false }
-                pipeline.ingestPageFragment(file, offset: offset, key: key)
-                return true
-            }
-            web.audio.onTime = { time, key, file in
-                pipeline.pageTime(time, key: key)
-                if let file, pipeline.acceptsPageAudio { direct.update(file, pageTime: time) }
-            }
-            web.audio.onReset = {
+            for tab in browser.tabs { wire(tab) }
+            browser.onTabCreated = { wire($0) }
+            browser.onSwitch = {
+                // The hidden player belongs to the tab that was left.
                 direct.stop()
-                pipeline.resetPage()
+                if pipeline.acceptsPageAudio { browser.current.audio.drain() }
             }
             direct.onAudio = { pcm, start, key in pipeline.ingestPCM(pcm, mediaStart: start, key: key) }
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: tab.probe, message: message, start: start, stop: stop)
         }
+        .sheet(isPresented: $showTabs) { TabsSheet(browser: browser) }
+        .sheet(item: $pagesKind) { kind in PagesSheet(browser: browser, kind: kind) }
         // Only used to download a missing translation pack; translating itself runs in Pipeline.
         .onChange(of: pipeline.needsTranslationDownload) { _, needed in
             config = needed
@@ -253,21 +256,80 @@ struct ContentView: View {
         }
     }
 
-    private var addressBar: some View {
+    /// Connects a tab's caption hooks. Only the visible tab feeds the captions.
+    private func wire(_ tab: WebModel) {
+        tab.audio.sink = { [weak tab] file, offset, key in
+            guard let tab, browser.current === tab, pipeline.acceptsPageAudio else { return false }
+            pipeline.ingestPageFragment(file, offset: offset, key: key)
+            return true
+        }
+        tab.audio.onTime = { [weak tab] time, key, file in
+            guard let tab, browser.current === tab else { return }
+            pipeline.pageTime(time, key: key)
+            if let file, pipeline.acceptsPageAudio { direct.update(file, pageTime: time) }
+        }
+        tab.audio.onReset = { [weak tab] in
+            guard let tab, browser.current === tab else { return }
+            direct.stop()
+            pipeline.resetPage()
+        }
+    }
+
+    private func addressBar(_ tab: WebModel) -> some View {
         HStack(spacing: 10) {
-            Button { web.webView.goBack() } label: { Image(systemName: "chevron.left") }
-                .disabled(!web.canGoBack)
-            Button { web.webView.goForward() } label: { Image(systemName: "chevron.right") }
-                .disabled(!web.canGoForward)
-            TextField("Địa chỉ hoặc từ khóa", text: $web.addressText)
+            Button { tab.webView.goBack() } label: { Image(systemName: "chevron.left") }
+                .disabled(!tab.canGoBack)
+            TextField("Địa chỉ hoặc từ khóa", text: Bindable(tab).addressText)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(.webSearch)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.go)
-                .onSubmit { web.go() }
-            Button { web.webView.reload() } label: { Image(systemName: "arrow.clockwise") }
-            Button { showSettings = true } label: { Image(systemName: "gearshape") }
+                .focused($addressFocused)
+                .onChange(of: addressFocused) { _, editing in tab.isEditingAddress = editing }
+                .onSubmit { tab.go() }
+            Button { showSettings = true } label: { Image(systemName: "captions.bubble") }
+            Button { showTabs = true } label: {
+                Text("\(browser.tabs.count)")
+                    .font(.caption.bold())
+                    .frame(width: 22, height: 22)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineWidth: 1.5))
+            }
+            Menu {
+                Button { tab.loading ? tab.webView.stopLoading() : _ = tab.webView.reload() } label: {
+                    Label(tab.loading ? "Dừng tải" : "Tải lại", systemImage: tab.loading ? "xmark" : "arrow.clockwise")
+                }
+                Button { tab.webView.goForward() } label: { Label("Tiến", systemImage: "chevron.right") }
+                    .disabled(!tab.canGoForward)
+                Button {
+                    tab.addressText = WebModel.home
+                    tab.go()
+                } label: { Label("Trang chủ", systemImage: "house") }
+                Divider()
+                if let url = tab.currentURL {
+                    let saved = browser.bookmarks.list.contains(url.absoluteString)
+                    Button {
+                        if saved {
+                            browser.bookmarks.remove(url.absoluteString)
+                        } else {
+                            browser.bookmarks.add(title: tab.title.isEmpty ? (url.host ?? url.absoluteString) : tab.title, url: url.absoluteString)
+                        }
+                    } label: { Label(saved ? "Bỏ dấu trang" : "Thêm dấu trang", systemImage: saved ? "bookmark.fill" : "bookmark") }
+                }
+                Button { pagesKind = .bookmarks } label: { Label("Dấu trang", systemImage: "book") }
+                Button { pagesKind = .history } label: { Label("Lịch sử", systemImage: "clock") }
+                Divider()
+                if let url = tab.currentURL {
+                    ShareLink(item: url) { Label("Chia sẻ", systemImage: "square.and.arrow.up") }
+                }
+                Button { tab.find() } label: { Label("Tìm trong trang", systemImage: "magnifyingglass") }
+                Button { tab.toggleDesktop() } label: {
+                    Label(tab.desktop ? "Trang cho điện thoại" : "Trang cho máy tính", systemImage: tab.desktop ? "iphone" : "desktopcomputer")
+                }
+                Toggle(isOn: Bindable(browser).blockPopups) {
+                    Label(browser.blockedPopups > 0 ? "Chặn cửa sổ bật lên (đã chặn \(browser.blockedPopups))" : "Chặn cửa sổ bật lên", systemImage: "rectangle.on.rectangle.slash")
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -288,7 +350,7 @@ struct ContentView: View {
             guard pipeline.status == .listening else { return }
             switch audioSource {
             case .broadcast: launcher.present()
-            case .page: web.audio.drain()
+            case .page: browser.current.audio.drain()
             }
         }
     }

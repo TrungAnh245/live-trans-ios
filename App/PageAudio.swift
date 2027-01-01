@@ -202,6 +202,8 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
     /// The browser left the page.
     var onReset: (() -> Void)?
 
+    /// Keeps the streams of different tabs apart (two tabs can show the same site).
+    private let tab = String(UUID().uuidString.prefix(4))
     private var assemblers: [String: FragmentAssembler] = [:]
     private var watched = WatchedFrame()
     /// Fragments that arrived before the user pressed Start, replayed by `drain()`.
@@ -233,7 +235,7 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let kind = body["kind"] as? String else { return }
-        let host = message.frameInfo.request.url?.host ?? ""
+        let host = tab + ":" + (message.frameInfo.request.url?.host ?? "")
         if kind == "time" {
             let id = (body["id"] as? NSNumber)?.intValue ?? 0
             guard let t = (body["t"] as? NSNumber)?.doubleValue else { return }
