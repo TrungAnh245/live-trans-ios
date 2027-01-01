@@ -1,22 +1,6 @@
 import AVFoundation
 import Observation
-import ReplayKit
 import Speech
-
-/// Where the audio comes from.
-enum AudioSource: CaseIterable, Sendable {
-    /// ReplayKit in-app capture: one system permission prompt, no broadcast step.
-    case inApp
-    /// The broadcast extension (system-wide capture), started from the broadcast picker.
-    case broadcast
-
-    var displayName: String {
-        switch self {
-        case .inApp: "Trong app"
-        case .broadcast: "Phát sóng màn hình"
-        }
-    }
-}
 
 /// Thread-safe counters for incoming audio: how many chunks, and how loud the latest one was.
 final class AudioMeter: @unchecked Sendable {
@@ -117,7 +101,6 @@ final class Pipeline {
 
     @ObservationIgnored private let receiver = AudioReceiver()
     @ObservationIgnored private let meter = AudioMeter()
-    @ObservationIgnored private var capturingInApp = false
     @ObservationIgnored private var analyzer: SpeechAnalyzer?
     @ObservationIgnored private var feeder: AnalyzerFeeder?
     @ObservationIgnored private var resultsTask: Task<Void, Never>?
@@ -136,7 +119,7 @@ final class Pipeline {
         return stream
     }
 
-    func start(pair: LanguagePair, audioSource: AudioSource) async {
+    func start(pair: LanguagePair) async {
         stop()
         status = .preparing
         do {
@@ -178,14 +161,8 @@ final class Pipeline {
                 meter.note(data)
                 feeder.feed(data)
             }
-            switch audioSource {
-            case .inApp:
-                try await startInAppCapture(sink: sink)
-                capturingInApp = true
-            case .broadcast:
-                receiver.onChunk = sink
-                try receiver.start()
-            }
+            receiver.onChunk = sink
+            try receiver.start()
             stats = SoakStats(startedAt: .now, lastCaptionAt: nil, chunks: 0, dropped: 0)
             translationsRequested = 0
             translationsDone = 0
@@ -199,26 +176,7 @@ final class Pipeline {
         }
     }
 
-    /// Captures this app's own audio (the web page's video) with ReplayKit; video frames are ignored.
-    private func startInAppCapture(sink: @escaping @Sendable (Data) -> Void) async throws {
-        let recorder = RPScreenRecorder.shared()
-        recorder.isMicrophoneEnabled = false
-        let converter = PCMConverter()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            recorder.startCapture(handler: { sample, type, error in
-                guard error == nil, type == .audioApp, let pcm = converter.convert(sample) else { return }
-                sink(pcm)
-            }, completionHandler: { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            })
-        }
-    }
-
     func stop() {
-        if capturingInApp {
-            capturingInApp = false
-            RPScreenRecorder.shared().stopCapture { _ in }
-        }
         receiver.stop()
         receiver.onChunk = nil
         feeder?.finish()

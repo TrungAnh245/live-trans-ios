@@ -2,14 +2,29 @@ import ReplayKit
 import SwiftUI
 import Translation
 
-struct BroadcastPicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+/// Owns the system broadcast picker so the Start button can open the broadcast sheet itself.
+/// In-app ReplayKit capture returns silence for web audio (WebKit plays it in another process),
+/// so the system-wide broadcast is the only capture that works for every website.
+@MainActor
+final class BroadcastLauncher {
+    let picker: RPSystemBroadcastPickerView = {
         let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 60, height: 60))
         v.preferredExtension = "com.example.livecaption.broadcast"
         v.showsMicrophoneButton = false
         return v
-    }
+    }()
 
+    /// Opens the "Start Broadcast" sheet with the LiveCaption extension preselected.
+    func present() {
+        for case let button as UIButton in picker.subviews {
+            button.sendActions(for: .touchUpInside)
+        }
+    }
+}
+
+struct BroadcastPicker: UIViewRepresentable {
+    let launcher: BroadcastLauncher
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView { launcher.picker }
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 }
 
@@ -24,7 +39,7 @@ struct CaptionBar: View {
         case .needsLanguagePack(let name): return "Đang tải gói nhận dạng \(name)…"
         case .error(let e): return "Lỗi: \(e)"
         case .listening:
-            if !pipeline.audioActive { return "Chưa có âm thanh. Phát video, hoặc mở ⚙ để xem trạng thái." }
+            if !pipeline.audioActive { return "Chưa có âm thanh. Mở ⚙ và bấm nút phát sóng." }
             return pipeline.originalText.isEmpty ? "đang nghe…" : nil
         }
     }
@@ -63,7 +78,7 @@ struct SettingsSheet: View {
     let pipeline: Pipeline
     @Binding var source: SourceLanguage
     @Binding var target: TargetLanguage
-    @Binding var audioSource: AudioSource
+    let launcher: BroadcastLauncher
     let message: String?
     let start: () -> Void
     let stop: () -> Void
@@ -84,28 +99,15 @@ struct SettingsSheet: View {
                 }
                 .disabled(running)
 
-                Section("Nguồn âm thanh") {
-                    Picker("Nguồn", selection: $audioSource) {
-                        ForEach(AudioSource.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    Text(audioSource == .inApp
-                         ? "Thu tiếng của trang web ngay trong app. iOS sẽ hỏi quyền ghi màn hình khi bắt đầu."
-                         : "Dùng khi cách \"Trong app\" không thu được tiếng. Cần bấm bắt đầu phát sóng.")
-                        .font(.footnote)
-                }
-                .disabled(running)
-
                 Section("Điều khiển") {
-                    Button(running ? "Dừng" : "Bắt đầu nghe") { running ? stop() : start() }
-                    if audioSource == .broadcast {
-                        HStack {
-                            Text("Bắt đầu phát sóng màn hình")
-                            Spacer()
-                            BroadcastPicker().frame(width: 60, height: 60)
-                        }
+                    Button(running ? "Dừng" : "Bắt đầu") { running ? stop() : start() }
+                    HStack {
+                        Text("Hộp thoại phát sóng không hiện? Bấm nút này")
+                            .font(.footnote)
+                        Spacer()
+                        BroadcastPicker(launcher: launcher).frame(width: 60, height: 60)
                     }
-                    Text("Đóng bảng này và phát video trên trang web. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
+                    Text("Bấm Bắt đầu, rồi bấm \"Bắt đầu phát sóng\" trong hộp thoại của iOS. Sau đó đóng bảng này và phát video. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
                         .font(.footnote)
                 }
 
@@ -142,7 +144,7 @@ struct ContentView: View {
     @State private var web = WebModel()
     @State private var source: SourceLanguage = .english
     @State private var target: TargetLanguage = .vietnamese
-    @State private var audioSource: AudioSource = .inApp
+    @State private var launcher = BroadcastLauncher()
     @State private var config: TranslationSession.Configuration?
     @State private var message: String?
     @State private var showSettings = true
@@ -154,7 +156,7 @@ struct ContentView: View {
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, message: message, start: start, stop: stop)
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, launcher: launcher, message: message, start: start, stop: stop)
         }
         .translationTask(config) { session in
             let stream = pipeline.makeTranslationStream()
@@ -213,8 +215,10 @@ struct ContentView: View {
             return
         }
         config = TranslationSession.Configuration(source: pair.source.translationLanguage, target: pair.target.translationLanguage)
-        let audioSource = audioSource
-        Task { await pipeline.start(pair: pair, audioSource: audioSource) }
+        Task {
+            await pipeline.start(pair: pair)
+            if pipeline.status == .listening { launcher.present() }
+        }
     }
 
     private func stop() {
