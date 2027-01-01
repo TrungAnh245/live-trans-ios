@@ -83,6 +83,14 @@ final class TSDemuxTests: XCTestCase {
                        [UInt8](repeating: 0xAA, count: 170) + [UInt8](repeating: 0xBB, count: 184) + [UInt8](repeating: 0xCC, count: 173))
     }
 
+    func test_findsPacketsBehindAFakePictureHeader() {
+        let packets = (0..<4).flatMap { _ in packet([0x47, 0x01, 0x02, 0x10], fill: 0x00) }
+        let fake: [UInt8] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x47, 0x00, 0x01]
+        XCTAssertEqual(tsSyncOffset(Data(fake + packets)), fake.count)
+        XCTAssertEqual(tsSyncOffset(Data(packets)), 0)
+        XCTAssertNil(tsSyncOffset(Data([UInt8](repeating: 0x11, count: 1000))))
+    }
+
     func test_noAudioGivesNil() {
         XCTAssertNil(demuxTSAudio(Data([UInt8](repeating: 0, count: 400))))
     }

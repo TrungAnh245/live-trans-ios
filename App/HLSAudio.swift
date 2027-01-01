@@ -209,6 +209,22 @@ func demuxTSAudio(_ ts: Data) -> (audio: Data, isMP3: Bool)? {
     return out.isEmpty ? nil : (Data(out), isMP3)
 }
 
+/// Where transport-stream packets begin. Some sites put a fake picture header in front of each segment.
+func tsSyncOffset(_ data: Data, searchLimit: Int = 2_000_000) -> Int? {
+    let count = data.count
+    guard count >= 188 * 3 else { return nil }
+    return data.withUnsafeBytes { raw -> Int? in
+        let b = raw.bindMemory(to: UInt8.self)
+        var i = 0
+        let last = min(count - 188 * 2 - 1, searchLimit)
+        while i <= last {
+            if b[i] == 0x47, b[i + 188] == 0x47, b[i + 376] == 0x47 { return i }
+            i += 1
+        }
+        return nil
+    }
+}
+
 // MARK: Decoding
 
 enum HLSError: LocalizedError {
@@ -296,6 +312,10 @@ func decodeHLSSegment(_ segment: Data, initData: Data?) async throws -> Data {
     }
     if head[0] == 0xFF, head[1] & 0xE0 == 0xE0 {
         return try decodeAudioData(data, fileExtension: "mp3")
+    }
+    // A transport stream hidden behind another file's header.
+    if let offset = tsSyncOffset(data), let audio = demuxTSAudio(Data(data.dropFirst(offset))) {
+        return try decodeAudioData(audio.audio, fileExtension: audio.isMP3 ? "mp3" : "aac")
     }
     throw HLSError.unknownFormat(head.map { String(format: "%02x", $0) }.joined())
 }
