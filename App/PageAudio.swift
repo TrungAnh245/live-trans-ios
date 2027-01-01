@@ -1,0 +1,171 @@
+import AVFoundation
+import Foundation
+import WebKit
+
+/// Rebuilds decodable MP4 files from the byte chunks a page appends to an audio SourceBuffer.
+/// Chunks can be cut anywhere, so bytes are buffered until whole top-level boxes are available.
+/// Every finished fragment (moof + mdat) is returned as one file: init segment + fragment.
+struct FragmentAssembler {
+    private var pending: [UInt8] = []
+    private var ftyp: [UInt8] = []
+    private var moof: [UInt8]?
+    private(set) var initSegment: [UInt8]?
+
+    /// Forget partial data (the page aborted its append); the init segment stays valid.
+    mutating func reset() {
+        pending.removeAll()
+        moof = nil
+    }
+
+    mutating func append(_ data: Data) -> [Data] {
+        pending.append(contentsOf: data)
+        var out: [Data] = []
+        while pending.count >= 8 {
+            var size = Int(pending[0]) << 24 | Int(pending[1]) << 16 | Int(pending[2]) << 8 | Int(pending[3])
+            let typeBytes = pending[4..<8]
+            guard typeBytes.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x20 }) else {
+                // Not at a box boundary (garbage or an unsupported container): drop what we have.
+                reset()
+                break
+            }
+            if size == 1 {
+                guard pending.count >= 16 else { break }
+                size = pending[8..<16].reduce(0) { $0 << 8 | Int($1) }
+            }
+            guard size >= 8 else { reset(); break }
+            guard pending.count >= size else { break }
+            let box = Array(pending[0..<size])
+            pending.removeFirst(size)
+            switch String(decoding: typeBytes, as: UTF8.self) {
+            case "ftyp":
+                ftyp = box
+            case "moov":
+                initSegment = ftyp + box
+                moof = nil
+            case "moof":
+                moof = box
+            case "mdat":
+                if let m = moof, let i = initSegment { out.append(Data(i + m + box)) }
+                moof = nil
+            default:
+                break
+            }
+        }
+        return out
+    }
+}
+
+enum PageAudioError: LocalizedError {
+    case noAudioTrack
+    case readFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noAudioTrack: "không có rãnh âm thanh"
+        case .readFailed(let m): m
+        }
+    }
+}
+
+/// Decodes one assembled MP4 fragment to 16 kHz mono Int16 PCM. `start` is the fragment's media time in seconds.
+func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double) {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+    try file.write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let asset = AVURLAsset(url: url)
+    guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw PageAudioError.noAudioTrack }
+    let reader = try AVAssetReader(asset: asset)
+    let settings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: AudioBridge.sampleRate,
+        AVNumberOfChannelsKey: 1,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false,
+    ]
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+    reader.add(output)
+    guard reader.startReading() else { throw PageAudioError.readFailed(reader.error?.localizedDescription ?? "không đọc được") }
+    var pcm = Data()
+    var start: Double?
+    while let sample = output.copyNextSampleBuffer() {
+        if start == nil {
+            let t = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if t.isFinite { start = t }
+        }
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { continue }
+        var chunk = Data(count: length)
+        let status = chunk.withUnsafeMutableBytes { raw in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
+        }
+        if status == kCMBlockBufferNoErr { pcm.append(chunk) }
+    }
+    if reader.status == .failed { throw PageAudioError.readFailed(reader.error?.localizedDescription ?? "đọc lỗi") }
+    return (pcm, start ?? 0)
+}
+
+/// Receives the audio data the injected script copies from the page, and the video's playback time.
+@MainActor
+final class PageAudioBridge: NSObject, WKScriptMessageHandler {
+    /// Gives a finished fragment to the pipeline. Returns false when the pipeline is not listening yet.
+    var sink: ((Data, Double) -> Bool)?
+    var onTime: ((Double) -> Void)?
+    var onNewBuffer: (() -> Void)?
+
+    private var assemblers: [String: FragmentAssembler] = [:]
+    /// Fragments that arrived before the user pressed Start, replayed by `drain()`.
+    private var waiting: [(file: Data, offset: Double)] = []
+    private let maxWaiting = 60
+
+    func install(in controller: WKUserContentController) {
+        controller.add(self, contentWorld: .page, name: "lcAudio")
+    }
+
+    func reset() {
+        assemblers = [:]
+        waiting = []
+    }
+
+    func drain() {
+        let items = waiting
+        waiting = []
+        for item in items { deliver(item.file, item.offset) }
+    }
+
+    private func deliver(_ file: Data, _ offset: Double) {
+        if sink?(file, offset) != true {
+            waiting.append((file, offset))
+            if waiting.count > maxWaiting { waiting.removeFirst(waiting.count - maxWaiting) }
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let kind = body["kind"] as? String else { return }
+        if kind == "time" {
+            if let t = (body["t"] as? NSNumber)?.doubleValue { onTime?(t) }
+            return
+        }
+        let host = message.frameInfo.request.url?.host ?? ""
+        let key = "\(host)#\((body["id"] as? NSNumber)?.intValue ?? 0)"
+        switch kind {
+        case "new":
+            assemblers[key] = FragmentAssembler()
+            waiting = []
+            onNewBuffer?()
+        case "abort":
+            assemblers[key]?.reset()
+        case "append":
+            guard let b64 = body["data"] as? String, let data = Data(base64Encoded: b64) else { return }
+            let offset = (body["offset"] as? NSNumber)?.doubleValue ?? 0
+            var assembler = assemblers[key] ?? FragmentAssembler()
+            let files = assembler.append(data)
+            assemblers[key] = assembler
+            for file in files { deliver(file, offset) }
+        default:
+            break
+        }
+    }
+}

@@ -26,6 +26,7 @@ final class WebModel: NSObject, WKNavigationDelegate {
 
     @ObservationIgnored let webView: WKWebView
     @ObservationIgnored let probe: MediaProbe
+    @ObservationIgnored let audio: PageAudioBridge
     var addressText = WebModel.home
     var canGoBack = false
     var canGoForward = false
@@ -39,6 +40,9 @@ final class WebModel: NSObject, WKNavigationDelegate {
         let probe = MediaProbe()
         probe.install(in: config.userContentController)
         self.probe = probe
+        let audio = PageAudioBridge()
+        audio.install(in: config.userContentController)
+        self.audio = audio
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         webView.navigationDelegate = self
@@ -61,6 +65,7 @@ final class WebModel: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { sync() }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         probe.reset()
+        audio.reset()
         sync()
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { sync() }

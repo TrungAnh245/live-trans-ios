@@ -17,6 +17,37 @@ let mediaProbeScript = #"""
     var m = u.match(/\.(m3u8|mpd|ts|m4s|m4a|m4v|mp4|webm|aac|mp3)$/);
     return m ? m[1] : "other";
   }
+  var nextId = 0;
+  function isAudio(m) { m = String(m || "").toLowerCase(); return m.indexOf("audio/") === 0 || m.indexOf("mp4a") >= 0; }
+  function send(obj) { try { window.webkit.messageHandlers.lcAudio.postMessage(obj); } catch (e) {} }
+  function b64(u8) {
+    var s = "";
+    for (var i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  // iOS can decode MP4/AAC for us but not WebM, so tell pages WebM is unsupported and they pick MP4.
+  function noWebm(C) {
+    if (!C || typeof C.isTypeSupported !== "function") return;
+    var orig = C.isTypeSupported.bind(C);
+    C.isTypeSupported = function (type) { return /webm/i.test(String(type)) ? false : orig(type); };
+  }
+  noWebm(window.MediaSource);
+  noWebm(window.ManagedMediaSource);
+  try {
+    var origCan = HTMLMediaElement.prototype.canPlayType;
+    HTMLMediaElement.prototype.canPlayType = function (type) { return /webm/i.test(String(type)) ? "" : origCan.apply(this, arguments); };
+  } catch (e) {}
+  try {
+    var mc = navigator.mediaCapabilities;
+    if (mc && mc.decodingInfo) {
+      var origInfo = mc.decodingInfo.bind(mc);
+      mc.decodingInfo = function (cfg) {
+        var types = ((cfg && cfg.audio && cfg.audio.contentType) || "") + ((cfg && cfg.video && cfg.video.contentType) || "");
+        if (/webm/i.test(types)) return Promise.resolve({ supported: false, smooth: false, powerEfficient: false });
+        return origInfo(cfg);
+      };
+    }
+  } catch (e) {}
   function bump(k) { if (k !== "other" && k !== "none") stats.net[k] = (stats.net[k] || 0) + 1; }
 
   // On iPhone only the Managed* classes are exposed, and they inherit these methods from
@@ -33,7 +64,13 @@ let mediaProbeScript = #"""
     var orig = proto.addSourceBuffer;
     proto.addSourceBuffer = function (mime) {
       var sb = orig.apply(this, arguments);
-      try { sb.__lcMime = String(mime); if (!stats.mse[sb.__lcMime]) stats.mse[sb.__lcMime] = { bytes: 0, appends: 0 }; } catch (e) {}
+      try {
+        sb.__lcMime = String(mime);
+        if (!stats.mse[sb.__lcMime]) stats.mse[sb.__lcMime] = { bytes: 0, appends: 0 };
+        sb.__lcId = ++nextId;
+        sb.__lcAudio = isAudio(mime);
+        if (sb.__lcAudio) send({ kind: "new", id: sb.__lcId, mime: sb.__lcMime });
+      } catch (e) {}
       return sb;
     };
   }
@@ -48,10 +85,26 @@ let mediaProbeScript = #"""
         var s = stats.mse[m] || (stats.mse[m] = { bytes: 0, appends: 0 });
         s.bytes += (data && data.byteLength) || 0;
         s.appends += 1;
+        if (this.__lcAudio && data) {
+          var u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          send({ kind: "append", id: this.__lcId, offset: this.timestampOffset || 0, data: b64(u8) });
+        }
       } catch (e) {}
       return orig.apply(this, arguments);
     };
   }
+  function hookAbort(C) {
+    var proto = owner(C, "abort");
+    if (!proto || proto.__lcAbortHooked) return;
+    proto.__lcAbortHooked = true;
+    var orig = proto.abort;
+    proto.abort = function () {
+      try { if (this.__lcAudio) send({ kind: "abort", id: this.__lcId }); } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+  }
+  hookAbort(window.SourceBuffer);
+  hookAbort(window.ManagedSourceBuffer);
   hookSource(window.MediaSource);
   hookSource(window.ManagedMediaSource);
   hookBuffer(window.SourceBuffer);
@@ -89,6 +142,15 @@ let mediaProbeScript = #"""
     } catch (e) {}
   }
   setInterval(report, 2000);
+  // Playback position of the video being watched, so captions can be shown at the right moment.
+  setInterval(function () {
+    try {
+      var els = document.querySelectorAll("video");
+      var pick = null;
+      for (var i = 0; i < els.length; i++) { if (!els[i].paused) { pick = els[i]; break; } }
+      if (pick) send({ kind: "time", t: pick.currentTime });
+    } catch (e) {}
+  }, 250);
 })();
 """#
 

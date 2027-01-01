@@ -70,3 +70,9 @@ After trying the spike on device, the user rejected the floating PiP window: the
 - Audio capture stays on the ReplayKit broadcast extension (proven on the user's device). In-app capture without the broadcast step is a possible later simplification, untested.
 - PiP captions and background keep-alive are removed. Languages, start/stop, broadcast button and status move to a settings sheet.
 - Known limit: a video's native fullscreen player covers the caption bar.
+
+## Change 2027-01-01 (2): audio taken from the page itself (user decision)
+The user asked for audio to be captured without the screen broadcast. Measured on their device: in-app ReplayKit capture returns silence for web audio; an injected script does see the data YouTube appends to its audio SourceBuffer (ManagedMediaSource, WebM/Opus by default).
+- Default audio source "Từ trang web": an injected script copies the bytes appended to audio SourceBuffers, reports WebM as unsupported so pages choose MP4/AAC, and reports the video's playback time. The app reassembles MP4 fragments, decodes them with AVAssetReader, recognizes ahead of playback and shows each sentence as a cue at its media time.
+- "Phát sóng màn hình" stays as the second source for pages that do not use MSE (native HLS, direct files).
+- Unverified on device as of this change: MP4 fallback on YouTube, fragment decoding, cue timing.

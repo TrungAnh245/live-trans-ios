@@ -39,13 +39,16 @@ struct CaptionBar: View {
         case .needsLanguagePack(let name): return "Đang tải gói nhận dạng \(name)…"
         case .error(let e): return "Lỗi: \(e)"
         case .listening:
+            if pipeline.audioSource == .page {
+                return pipeline.pageFragments == 0 ? "Đang chờ dữ liệu âm thanh từ trang. Phát video, hoặc tải lại trang." : nil
+            }
             if !pipeline.audioActive { return "Chưa có âm thanh. Mở ⚙ và bấm nút phát sóng." }
             return pipeline.originalText.isEmpty ? "đang nghe…" : nil
         }
     }
 
     var body: some View {
-        if pipeline.status != .idle {
+        if pipeline.status != .idle, hint != nil || !pipeline.originalText.isEmpty {
             VStack(spacing: 4) {
                 if let hint {
                     Text(hint).font(.footnote).foregroundStyle(.white.opacity(0.8))
@@ -78,6 +81,7 @@ struct SettingsSheet: View {
     let pipeline: Pipeline
     @Binding var source: SourceLanguage
     @Binding var target: TargetLanguage
+    @Binding var audioSource: AudioSource
     let launcher: BroadcastLauncher
     let probe: MediaProbe
     let message: String?
@@ -100,15 +104,29 @@ struct SettingsSheet: View {
                 }
                 .disabled(running)
 
+                Section("Nguồn âm thanh") {
+                    Picker("Nguồn", selection: $audioSource) {
+                        ForEach(AudioSource.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(audioSource == .page
+                         ? "Lấy dữ liệu âm thanh ngay từ trang, không cần phát sóng. Phụ đề khớp theo thời gian video. Chỉ chạy với trang nạp video bằng JavaScript (xem mục Chẩn đoán)."
+                         : "Thu toàn bộ âm thanh của máy. Chạy với mọi trang, cần bấm bắt đầu phát sóng.")
+                        .font(.footnote)
+                }
+                .disabled(running)
+
                 Section("Điều khiển") {
                     Button(running ? "Dừng" : "Bắt đầu") { running ? stop() : start() }
-                    HStack {
-                        Text("Hộp thoại phát sóng không hiện? Bấm nút này")
-                            .font(.footnote)
-                        Spacer()
-                        BroadcastPicker(launcher: launcher).frame(width: 60, height: 60)
+                    if audioSource == .broadcast {
+                        HStack {
+                            Text("Hộp thoại phát sóng không hiện? Bấm nút này")
+                                .font(.footnote)
+                            Spacer()
+                            BroadcastPicker(launcher: launcher).frame(width: 60, height: 60)
+                        }
                     }
-                    Text("Bấm Bắt đầu, rồi bấm \"Bắt đầu phát sóng\" trong hộp thoại của iOS. Sau đó đóng bảng này và phát video. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
+                    Text("Sau khi bấm Bắt đầu, đóng bảng này và phát video. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
                         .font(.footnote)
                 }
 
@@ -116,6 +134,10 @@ struct SettingsSheet: View {
                     Text(statusText)
                     Text("Âm thanh: \(pipeline.audioActive ? "đang nhận" : "chưa có") · gói: \(pipeline.stats.chunks) · mất: \(pipeline.stats.dropped) · mức: \(pipeline.audioPeak)")
                         .font(.footnote.monospacedDigit())
+                    if pipeline.audioSource == .page {
+                        Text("Trang: \(pipeline.pageInfo) · câu: \(pipeline.cueCount)")
+                            .font(.footnote.monospacedDigit())
+                    }
                     Text("Dịch: \(pipeline.translationInfo) · gửi: \(pipeline.translationsRequested) · xong: \(pipeline.translationsDone)")
                         .font(.footnote.monospacedDigit())
                     if let message { Text(message).foregroundStyle(.red) }
@@ -160,6 +182,7 @@ struct ContentView: View {
     @State private var source: SourceLanguage = .english
     @State private var target: TargetLanguage = .vietnamese
     @State private var launcher = BroadcastLauncher()
+    @State private var audioSource: AudioSource = .page
     @State private var config: TranslationSession.Configuration?
     @State private var message: String?
     @State private var showSettings = true
@@ -170,8 +193,17 @@ struct ContentView: View {
             WebView(model: web)
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
+        .onAppear {
+            web.audio.sink = { file, offset in
+                guard pipeline.acceptsPageAudio else { return false }
+                pipeline.ingestPageFragment(file, offset: offset)
+                return true
+            }
+            web.audio.onTime = { pipeline.pageTime($0) }
+            web.audio.onNewBuffer = { pipeline.resetPage() }
+        }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(pipeline: pipeline, source: $source, target: $target, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
         }
         // Only used to download a missing translation pack; translating itself runs in Pipeline.
         .onChange(of: pipeline.needsTranslationDownload) { _, needed in
@@ -218,9 +250,14 @@ struct ContentView: View {
             message = "Ngôn ngữ âm thanh và ngôn ngữ dịch phải khác nhau"
             return
         }
+        let audioSource = audioSource
         Task {
-            await pipeline.start(pair: pair)
-            if pipeline.status == .listening { launcher.present() }
+            await pipeline.start(pair: pair, audioSource: audioSource)
+            guard pipeline.status == .listening else { return }
+            switch audioSource {
+            case .broadcast: launcher.present()
+            case .page: web.audio.drain()
+            }
         }
     }
 

@@ -3,6 +3,35 @@ import Observation
 import Speech
 import Translation
 
+/// Where the audio comes from.
+enum AudioSource: CaseIterable, Sendable {
+    /// Audio data copied from the page as it feeds its player (no screen broadcast, works for MSE pages).
+    case page
+    /// The broadcast extension (system-wide capture): works for every page, needs the broadcast step.
+    case broadcast
+
+    var displayName: String {
+        switch self {
+        case .page: "Từ trang web"
+        case .broadcast: "Phát sóng màn hình"
+        }
+    }
+}
+
+/// One subtitle placed on the video's own timeline (seconds of media time).
+struct Cue {
+    let id: Int
+    var start: Double
+    var end: Double
+    var text: String
+    var translated: String?
+}
+
+private struct TranslationJob {
+    let cueID: Int?
+    let text: String
+}
+
 /// Thread-safe counters for incoming audio: how many chunks, and how loud the latest one was.
 final class AudioMeter: @unchecked Sendable {
     private let lock = NSLock()
@@ -100,7 +129,26 @@ final class Pipeline {
     /// True while the translation language pack has to be downloaded; the view then shows the system download sheet.
     var needsTranslationDownload = false
 
-    @ObservationIgnored private var translationContinuation: AsyncStream<String>.Continuation?
+    /// Page-audio mode.
+    var audioSource: AudioSource = .page
+    var pageFragments = 0
+    var pageInfo = "chưa có dữ liệu"
+    var cueCount = 0
+    var acceptsPageAudio: Bool { status == .listening && audioSource == .page }
+
+    @ObservationIgnored private var cues: [Cue] = []
+    @ObservationIgnored private var nextCueID = 0
+    /// Which stretch of the recognizer's timeline holds which stretch of media time.
+    @ObservationIgnored private var mapping: [(analyzerStart: Double, mediaStart: Double, duration: Double, epoch: Int)] = []
+    @ObservationIgnored private var fedSeconds = 0.0
+    @ObservationIgnored private var epoch = 0
+    @ObservationIgnored private var processed: Set<Int> = []
+    @ObservationIgnored private var pageNow = 0.0
+    @ObservationIgnored private var pageSeconds = 0.0
+    @ObservationIgnored private var fragmentContinuation: AsyncStream<(Data, Double)>.Continuation?
+    @ObservationIgnored private var decodeTask: Task<Void, Never>?
+
+    @ObservationIgnored private var translationContinuation: AsyncStream<TranslationJob>.Continuation?
     @ObservationIgnored private var translateTask: Task<Void, Never>?
     @ObservationIgnored private var translationPendingSince: Date?
     @ObservationIgnored private var currentPair: LanguagePair?
@@ -149,17 +197,30 @@ final class Pipeline {
         translateTask?.cancel()
         translationContinuation?.finish()
         let session = TranslationSession(installedSource: pair.source.translationLanguage, target: pair.target.translationLanguage)
-        let (stream, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        // Live audio only needs the newest text; page audio is ahead of playback, so every cue is translated in order.
+        let policy: AsyncStream<TranslationJob>.Continuation.BufferingPolicy = audioSource == .page ? .unbounded : .bufferingNewest(1)
+        let (stream, continuation) = AsyncStream<TranslationJob>.makeStream(bufferingPolicy: policy)
         translationContinuation = continuation
         translationInfo = "sẵn sàng"
+        // Cues recognized before the translation session was ready.
+        for cue in cues where cue.translated == nil {
+            translationsRequested += 1
+            continuation.yield(TranslationJob(cueID: cue.id, text: cue.text))
+        }
         translateTask = Task { [weak self] in
-            for await text in stream {
+            for await job in stream {
                 guard let self else { return }
                 self.translationPendingSince = .now
                 do {
-                    let response = try await session.translate(text)
+                    let response = try await session.translate(job.text)
                     self.translationPendingSince = nil
-                    self.setTranslated(response.targetText)
+                    if let id = job.cueID {
+                        if let index = self.cues.firstIndex(where: { $0.id == id }) { self.cues[index].translated = response.targetText }
+                        self.translationsDone += 1
+                        self.refreshPageCaption()
+                    } else {
+                        self.setTranslated(response.targetText)
+                    }
                     self.translationInfo = "đang dịch"
                 } catch {
                     self.translationPendingSince = nil
@@ -169,8 +230,9 @@ final class Pipeline {
         }
     }
 
-    func start(pair: LanguagePair) async {
+    func start(pair: LanguagePair, audioSource: AudioSource) async {
         stop()
+        self.audioSource = audioSource
         status = .preparing
         do {
             guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: pair.source.locale) else {
@@ -198,7 +260,7 @@ final class Pipeline {
                 do {
                     for try await result in transcriber.results {
                         let text = String(result.text.characters)
-                        self?.handle(text: text, isFinal: result.isFinal)
+                        self?.handle(text: text, isFinal: result.isFinal, range: result.range)
                     }
                 } catch {
                     self?.status = .error("Nhận dạng lỗi: \(error.localizedDescription)")
@@ -211,8 +273,19 @@ final class Pipeline {
                 meter.note(data)
                 feeder.feed(data)
             }
-            receiver.onChunk = sink
-            try receiver.start()
+            switch audioSource {
+            case .broadcast:
+                receiver.onChunk = sink
+                try receiver.start()
+            case .page:
+                let (fragments, fragmentContinuation) = AsyncStream<(Data, Double)>.makeStream()
+                self.fragmentContinuation = fragmentContinuation
+                decodeTask = Task { [weak self] in
+                    for await (file, offset) in fragments {
+                        await self?.process(file: file, offset: offset, feeder: feeder)
+                    }
+                }
+            }
             stats = SoakStats(startedAt: .now, lastCaptionAt: nil, chunks: 0, dropped: 0)
             translationsRequested = 0
             translationsDone = 0
@@ -237,6 +310,18 @@ final class Pipeline {
         resultsTask = nil
         tickTask?.cancel()
         tickTask = nil
+        decodeTask?.cancel()
+        decodeTask = nil
+        fragmentContinuation?.finish()
+        fragmentContinuation = nil
+        cues = []
+        cueCount = 0
+        mapping = []
+        processed = []
+        fedSeconds = 0
+        pageSeconds = 0
+        pageFragments = 0
+        pageInfo = "chưa có dữ liệu"
         translateTask?.cancel()
         translateTask = nil
         translationContinuation?.finish()
@@ -262,9 +347,106 @@ final class Pipeline {
         translatedText = text
     }
 
-    private func handle(text: String, isFinal: Bool) {
+    // MARK: Page audio
+
+    /// Queue one MP4 fragment copied from the page. `offset` is the SourceBuffer's timestampOffset.
+    func ingestPageFragment(_ file: Data, offset: Double) {
+        fragmentContinuation?.yield((file, offset))
+    }
+
+    /// A new video started in the page: its timeline starts over, so earlier cues no longer apply.
+    func resetPage() {
+        epoch += 1
+        cues = []
+        cueCount = 0
+        processed = []
+        pageNow = 0
+        if audioSource == .page {
+            originalText = ""
+            translatedText = ""
+        }
+    }
+
+    /// The watched video's current playback position.
+    func pageTime(_ t: Double) {
+        pageNow = t
+        refreshPageCaption()
+    }
+
+    private func process(file: Data, offset: Double, feeder: AnalyzerFeeder) async {
+        let startedEpoch = epoch
+        do {
+            let decoded = try await decodePageFragment(file)
+            guard startedEpoch == epoch, status == .listening else { return }
+            let duration = Double(decoded.pcm.count / 2) / AudioBridge.sampleRate
+            guard duration > 0 else { return }
+            let mediaStart = decoded.start + offset
+            let key = Int((mediaStart * 10).rounded())
+            guard !processed.contains(key) else { return }
+            processed.insert(key)
+            mapping.append((fedSeconds, mediaStart, duration, epoch))
+            if mapping.count > 4000 { mapping.removeFirst(mapping.count - 4000) }
+            fedSeconds += duration
+            pageSeconds += duration
+            pageFragments += 1
+            pageInfo = "\(pageFragments) đoạn · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))–\(Int(mediaStart + duration))"
+            meter.note(decoded.pcm)
+            var i = 0
+            while i < decoded.pcm.count {
+                let end = min(i + 32000, decoded.pcm.count)
+                feeder.feed(decoded.pcm.subdata(in: i..<end))
+                i = end
+            }
+        } catch {
+            pageInfo = "giải mã lỗi: \(error.localizedDescription)"
+        }
+    }
+
+    /// Media time for a moment on the recognizer's timeline, if that audio belongs to the current video.
+    private func mediaTime(forAnalyzerTime t: Double) -> Double? {
+        guard let entry = mapping.last(where: { $0.analyzerStart <= t + 0.001 }), entry.epoch == epoch else { return nil }
+        return entry.mediaStart + min(t - entry.analyzerStart, entry.duration)
+    }
+
+    private func addCue(text: String, range: CMTimeRange) {
+        let a0 = range.start.seconds, a1 = range.end.seconds
+        guard a0.isFinite, a1.isFinite, let start = mediaTime(forAnalyzerTime: a0) else { return }
+        let end = max(mediaTime(forAnalyzerTime: max(a0, a1 - 0.01)) ?? start, start + 0.5)
+        nextCueID += 1
+        let cue = Cue(id: nextCueID, start: start, end: end, text: text, translated: nil)
+        cues.append(cue)
+        if cues.count > 3000 { cues.removeFirst(cues.count - 3000) }
+        cueCount = cues.count
+        stats.lastCaptionAt = .now
+        if let translationContinuation {
+            translationsRequested += 1
+            translationContinuation.yield(TranslationJob(cueID: cue.id, text: text))
+        }
+        refreshPageCaption()
+    }
+
+    /// Show the cue that belongs to the video's current position.
+    private func refreshPageCaption() {
+        guard audioSource == .page, status == .listening else { return }
+        let now = pageNow
+        let current = cues.filter { $0.start <= now + 0.2 }.max { $0.start < $1.start }
+        if let current, now < current.end + 2.5 {
+            originalText = current.text
+            translatedText = current.translated ?? ""
+        } else {
+            originalText = ""
+            translatedText = ""
+        }
+    }
+
+    private func handle(text: String, isFinal: Bool, range: CMTimeRange) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if audioSource == .page {
+            // Page audio is recognized ahead of playback: only finished sentences become cues.
+            if isFinal { addCue(text: trimmed, range: range) }
+            return
+        }
         stats.lastCaptionAt = .now
         originalText = trimmed
         let now = Date()
@@ -273,7 +455,7 @@ final class Pipeline {
             lastSentAt = now
             if let translationContinuation {
                 translationsRequested += 1
-                translationContinuation.yield(trimmed)
+                translationContinuation.yield(TranslationJob(cueID: nil, text: trimmed))
             }
         }
     }
@@ -298,7 +480,7 @@ final class Pipeline {
                     self.lastChunkChangeAt = now
                 }
                 self.audioActive = now.timeIntervalSince(self.lastChunkChangeAt) < 3
-                if let last = self.stats.lastCaptionAt, now.timeIntervalSince(last) > 5 {
+                if self.audioSource == .broadcast, let last = self.stats.lastCaptionAt, now.timeIntervalSince(last) > 5 {
                     self.originalText = ""
                     self.translatedText = ""
                 }
