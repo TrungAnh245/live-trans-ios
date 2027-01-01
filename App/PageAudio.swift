@@ -172,6 +172,25 @@ func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double)
     return (pcm, mp4FragmentStart(file) ?? start ?? 0)
 }
 
+/// Picks which frame's playing video the captions follow when several frames report one:
+/// the one most likely being watched (audible, known stream) wins, and a quiet one takes over only
+/// after the current one stopped reporting.
+struct WatchedFrame {
+    private var frame: String?
+    private var score = 0
+    private var seen = 0.0
+
+    mutating func follow(frame candidate: String, score candidateScore: Int, now: Double) -> Bool {
+        if candidate == frame || frame == nil || candidateScore > score || now - seen > 1.0 {
+            frame = candidate
+            score = candidateScore
+            seen = now
+            return true
+        }
+        return false
+    }
+}
+
 /// Receives the audio data the injected script copies from the page, and the video's playback time.
 @MainActor
 final class PageAudioBridge: NSObject, WKScriptMessageHandler {
@@ -184,6 +203,7 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
     var onReset: (() -> Void)?
 
     private var assemblers: [String: FragmentAssembler] = [:]
+    private var watched = WatchedFrame()
     /// Fragments that arrived before the user pressed Start, replayed by `drain()`.
     private var waiting: [(file: Data, offset: Double, key: String)] = []
     private let maxWaiting = 60
@@ -217,6 +237,9 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
         if kind == "time" {
             let id = (body["id"] as? NSNumber)?.intValue ?? 0
             guard let t = (body["t"] as? NSNumber)?.doubleValue else { return }
+            // Several frames can play at once (a muted advert beside the video): follow one of them.
+            let frame = "\(host)|\(message.frameInfo.isMainFrame)"
+            guard watched.follow(frame: frame, score: (body["score"] as? NSNumber)?.intValue ?? 0, now: Date().timeIntervalSinceReferenceDate) else { return }
             if id == 0, let text = body["src"] as? String, let url = URL(string: text) {
                 let key = "\(host)#file\(abs(text.hashValue))"
                 onTime?(t, key, DirectSource(url: url, referer: message.frameInfo.request.url, userAgent: body["ua"] as? String, key: key))
