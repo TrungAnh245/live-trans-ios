@@ -55,6 +55,62 @@ struct FragmentAssembler {
     }
 }
 
+private func be32(_ b: [UInt8], _ i: Int) -> UInt64 {
+    UInt64(b[i]) << 24 | UInt64(b[i + 1]) << 16 | UInt64(b[i + 2]) << 8 | UInt64(b[i + 3])
+}
+
+/// The payload of the first box of `type` among the boxes in `range`.
+private func childBox(_ b: [UInt8], in range: Range<Int>, type: String) -> Range<Int>? {
+    var i = range.lowerBound
+    while i + 8 <= range.upperBound {
+        var size = Int(be32(b, i))
+        var header = 8
+        if size == 1 {
+            guard i + 16 <= range.upperBound else { return nil }
+            size = Int(truncatingIfNeeded: be32(b, i + 8) << 32 | be32(b, i + 12))
+            header = 16
+        } else if size == 0 {
+            size = range.upperBound - i
+        }
+        guard size >= header, size <= range.upperBound - i else { return nil }
+        if String(decoding: b[(i + 4)..<(i + 8)], as: UTF8.self) == type { return (i + header)..<(i + size) }
+        i += size
+    }
+    return nil
+}
+
+/// Where a fragment sits on the media timeline, in seconds: its decode time (moof/traf/tfdt) over the
+/// track's timescale (moov/trak/mdia/mdhd). The system reader starts every single-fragment file at zero,
+/// so this has to be read from the boxes.
+func mp4FragmentStart(_ file: Data) -> Double? {
+    let b = [UInt8](file)
+    var r = 0..<b.count
+    for type in ["moov", "trak", "mdia", "mdhd"] {
+        guard let next = childBox(b, in: r, type: type) else { return nil }
+        r = next
+    }
+    guard r.count >= 4 else { return nil }
+    let scaleAt = r.lowerBound + 4 + (b[r.lowerBound] == 1 ? 16 : 8)
+    guard scaleAt + 4 <= r.upperBound else { return nil }
+    let timescale = be32(b, scaleAt)
+    guard timescale > 0 else { return nil }
+    var f = 0..<b.count
+    for type in ["moof", "traf", "tfdt"] {
+        guard let next = childBox(b, in: f, type: type) else { return nil }
+        f = next
+    }
+    guard f.count >= 8 else { return nil }
+    let at = f.lowerBound + 4
+    let base: UInt64
+    if b[f.lowerBound] == 1 {
+        guard f.count >= 12 else { return nil }
+        base = be32(b, at) << 32 | be32(b, at + 4)
+    } else {
+        base = be32(b, at)
+    }
+    return Double(base) / Double(timescale)
+}
+
 enum PageAudioError: LocalizedError {
     case noAudioTrack
     case readFailed(String)
@@ -104,7 +160,8 @@ func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double)
         if status == kCMBlockBufferNoErr { pcm.append(chunk) }
     }
     if reader.status == .failed { throw PageAudioError.readFailed(reader.error?.localizedDescription ?? "đọc lỗi") }
-    return (pcm, start ?? 0)
+    // The reader's own timestamps start at zero for each file; the boxes hold the real position.
+    return (pcm, mp4FragmentStart(file) ?? start ?? 0)
 }
 
 /// Receives the audio data the injected script copies from the page, and the video's playback time.
