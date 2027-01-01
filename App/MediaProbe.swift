@@ -171,7 +171,15 @@ let mediaProbeScript = #"""
         var score = (audioIdOf(el) ? 2 : 0) + (el.muted || el.volume === 0 ? 0 : 1);
         if (score > best) { best = score; pick = el; }
       }
-      if (pick) send({ kind: "time", t: pick.currentTime, id: audioIdOf(pick) });
+      if (pick) {
+        var msg = { kind: "time", t: pick.currentTime, id: audioIdOf(pick) };
+        if (!msg.id) {
+          // A video played straight from a file address: the app fetches its sound itself.
+          var s = pick.currentSrc || pick.src || "";
+          if (/^https?:/i.test(s) && kind(s) !== "m3u8") { msg.src = s; msg.ua = navigator.userAgent; }
+        }
+        send(msg);
+      }
     } catch (e) {}
   }, 250);
 })();

@@ -186,6 +186,8 @@ final class Pipeline {
     @ObservationIgnored private var pageKeys: Set<String> = []
     @ObservationIgnored private var streams = StreamAliases()
     @ObservationIgnored private var dumpedKeys: Set<String> = []
+    @ObservationIgnored private var heard: [String: HeardRanges] = [:]
+    @ObservationIgnored private var lastPCMEnd: (key: String, end: Double)?
     @ObservationIgnored private var pageSeconds = 0.0
     @ObservationIgnored private var fragmentContinuation: AsyncStream<(Data, Double, String)>.Continuation?
     @ObservationIgnored private var decodeTask: Task<Void, Never>?
@@ -368,6 +370,8 @@ final class Pipeline {
         processed = []
         pageKeys = []
         streams = StreamAliases()
+        heard = [:]
+        lastPCMEnd = nil
         activeKey = nil
         lastFedKey = nil
         fedSeconds = 0
@@ -416,6 +420,8 @@ final class Pipeline {
         pageKeys = []
         streams = StreamAliases()
         dumpedKeys = []
+        heard = [:]
+        lastPCMEnd = nil
         activeKey = nil
         lastFedKey = nil
         pageNow = 0
@@ -430,6 +436,26 @@ final class Pipeline {
         pageNow = t
         activeKey = key.map { streams.canonical($0) }
         refreshPageCaption()
+    }
+
+    /// Sound of a video the page plays straight from a file, already decoded: 16 kHz mono PCM at `mediaStart`.
+    func ingestPCM(_ pcm: Data, mediaStart: Double, key: String) {
+        guard acceptsPageAudio, let feeder else { return }
+        let duration = Double(pcm.count / 2) / AudioBridge.sampleRate
+        guard duration > 0, heard[key, default: HeardRanges()].accept(start: mediaStart, duration: duration) else { return }
+        if lastPCMEnd?.key != key || abs((lastPCMEnd?.end ?? 0) - mediaStart) > 0.3 {
+            rlog(String(format: "direct audio from %.2f key=%@", mediaStart, key))
+        }
+        lastPCMEnd = (key, mediaStart + duration)
+        pageKeys.insert(key)
+        lastFedKey = key
+        mapping.append((fedSeconds, mediaStart, duration, epoch, key))
+        if mapping.count > 4000 { mapping.removeFirst(mapping.count - 4000) }
+        fedSeconds += duration
+        pageSeconds += duration
+        pageInfo = "\(pageKeys.count) luồng · file trực tiếp · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))"
+        meter.note(pcm)
+        feeder.feed(pcm)
     }
 
     private func process(file: Data, offset: Double, key rawKey: String, feeder: AnalyzerFeeder) async {

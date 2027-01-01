@@ -40,7 +40,7 @@ struct CaptionBar: View {
         case .error(let e): return "Lỗi: \(e)"
         case .listening:
             if pipeline.audioSource == .page {
-                return pipeline.pageFragments == 0 ? "Đang chờ dữ liệu âm thanh từ trang. Phát video, hoặc tải lại trang." : nil
+                return pipeline.pageFragments == 0 && pipeline.stats.chunks == 0 ? "Đang chờ dữ liệu âm thanh từ trang. Phát video, hoặc tải lại trang." : nil
             }
             if !pipeline.audioActive { return "Chưa có âm thanh. Mở ⚙ và bấm nút phát sóng." }
             return pipeline.originalText.isEmpty ? "đang nghe…" : nil
@@ -203,6 +203,7 @@ struct SettingsSheet: View {
 struct ContentView: View {
     @State private var pipeline = Pipeline()
     @State private var web = WebModel()
+    @State private var direct = DirectAudio()
     @State private var source: SourceLanguage = .english
     @State private var target: TargetLanguage = .vietnamese
     @State private var launcher = BroadcastLauncher()
@@ -223,8 +224,15 @@ struct ContentView: View {
                 pipeline.ingestPageFragment(file, offset: offset, key: key)
                 return true
             }
-            web.audio.onTime = { pipeline.pageTime($0, key: $1) }
-            web.audio.onReset = { pipeline.resetPage() }
+            web.audio.onTime = { time, key, file in
+                pipeline.pageTime(time, key: key)
+                if let file, pipeline.acceptsPageAudio { direct.update(file, pageTime: time) }
+            }
+            web.audio.onReset = {
+                direct.stop()
+                pipeline.resetPage()
+            }
+            direct.onAudio = { pcm, start, key in pipeline.ingestPCM(pcm, mediaStart: start, key: key) }
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)
@@ -286,6 +294,7 @@ struct ContentView: View {
     }
 
     private func stop() {
+        direct.stop()
         pipeline.stop()
         config = nil
     }

@@ -179,7 +179,7 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
     /// Arguments: fragment file, timestamp offset, stream key.
     var sink: ((Data, Double, String) -> Bool)?
     /// Playback position, and the key of the playing video's audio stream when the page could tell.
-    var onTime: ((Double, String?) -> Void)?
+    var onTime: ((Double, String?, DirectSource?) -> Void)?
     /// The browser left the page.
     var onReset: (() -> Void)?
 
@@ -216,7 +216,13 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
         let host = message.frameInfo.request.url?.host ?? ""
         if kind == "time" {
             let id = (body["id"] as? NSNumber)?.intValue ?? 0
-            if let t = (body["t"] as? NSNumber)?.doubleValue { onTime?(t, id > 0 ? "\(host)#\(id)" : nil) }
+            guard let t = (body["t"] as? NSNumber)?.doubleValue else { return }
+            if id == 0, let text = body["src"] as? String, let url = URL(string: text) {
+                let key = "\(host)#file\(abs(text.hashValue))"
+                onTime?(t, key, DirectSource(url: url, referer: message.frameInfo.request.url, userAgent: body["ua"] as? String, key: key))
+            } else {
+                onTime?(t, id > 0 ? "\(host)#\(id)" : nil, nil)
+            }
             return
         }
         let key = "\(host)#\((body["id"] as? NSNumber)?.intValue ?? 0)"
