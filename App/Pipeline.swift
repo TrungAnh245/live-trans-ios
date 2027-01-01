@@ -21,10 +21,19 @@ enum AudioSource: CaseIterable, Sendable {
 /// One subtitle placed on the video's own timeline (seconds of media time).
 struct Cue {
     let id: Int
+    /// Which of the page's audio streams this was heard in (a page can hold an ad, previews and the real video).
+    var key: String
     var start: Double
     var end: Double
     var text: String
     var translated: String?
+}
+
+/// The cue to show at `now` for the stream being watched. `key` nil means the stream is unknown: any stream counts.
+func captionCue(_ cues: [Cue], at now: Double, key: String?) -> Cue? {
+    let current = cues.filter { (key == nil || $0.key == key) && $0.start <= now + 0.2 }.max { $0.start < $1.start }
+    guard let current, now < current.end + 2.5 else { return nil }
+    return current
 }
 
 private struct TranslationJob {
@@ -139,13 +148,17 @@ final class Pipeline {
     @ObservationIgnored private var cues: [Cue] = []
     @ObservationIgnored private var nextCueID = 0
     /// Which stretch of the recognizer's timeline holds which stretch of media time.
-    @ObservationIgnored private var mapping: [(analyzerStart: Double, mediaStart: Double, duration: Double, epoch: Int)] = []
+    @ObservationIgnored private var mapping: [(analyzerStart: Double, mediaStart: Double, duration: Double, epoch: Int, key: String)] = []
     @ObservationIgnored private var fedSeconds = 0.0
     @ObservationIgnored private var epoch = 0
-    @ObservationIgnored private var processed: Set<Int> = []
+    @ObservationIgnored private var processed: Set<String> = []
     @ObservationIgnored private var pageNow = 0.0
+    /// The audio stream of the video that is playing, as reported by the page; nil when the page could not tell.
+    @ObservationIgnored private var activeKey: String?
+    @ObservationIgnored private var lastFedKey: String?
+    @ObservationIgnored private var pageKeys: Set<String> = []
     @ObservationIgnored private var pageSeconds = 0.0
-    @ObservationIgnored private var fragmentContinuation: AsyncStream<(Data, Double)>.Continuation?
+    @ObservationIgnored private var fragmentContinuation: AsyncStream<(Data, Double, String)>.Continuation?
     @ObservationIgnored private var decodeTask: Task<Void, Never>?
 
     @ObservationIgnored private var translationContinuation: AsyncStream<TranslationJob>.Continuation?
@@ -278,11 +291,11 @@ final class Pipeline {
                 receiver.onChunk = sink
                 try receiver.start()
             case .page:
-                let (fragments, fragmentContinuation) = AsyncStream<(Data, Double)>.makeStream()
+                let (fragments, fragmentContinuation) = AsyncStream<(Data, Double, String)>.makeStream()
                 self.fragmentContinuation = fragmentContinuation
                 decodeTask = Task { [weak self] in
-                    for await (file, offset) in fragments {
-                        await self?.process(file: file, offset: offset, feeder: feeder)
+                    for await (file, offset, key) in fragments {
+                        await self?.process(file: file, offset: offset, key: key, feeder: feeder)
                     }
                 }
             }
@@ -318,6 +331,9 @@ final class Pipeline {
         cueCount = 0
         mapping = []
         processed = []
+        pageKeys = []
+        activeKey = nil
+        lastFedKey = nil
         fedSeconds = 0
         pageSeconds = 0
         pageFragments = 0
@@ -350,16 +366,19 @@ final class Pipeline {
     // MARK: Page audio
 
     /// Queue one MP4 fragment copied from the page. `offset` is the SourceBuffer's timestampOffset.
-    func ingestPageFragment(_ file: Data, offset: Double) {
-        fragmentContinuation?.yield((file, offset))
+    func ingestPageFragment(_ file: Data, offset: Double, key: String) {
+        fragmentContinuation?.yield((file, offset, key))
     }
 
-    /// A new video started in the page: its timeline starts over, so earlier cues no longer apply.
+    /// The browser went to another page: its streams are gone, so earlier cues no longer apply.
     func resetPage() {
         epoch += 1
         cues = []
         cueCount = 0
         processed = []
+        pageKeys = []
+        activeKey = nil
+        lastFedKey = nil
         pageNow = 0
         if audioSource == .page {
             originalText = ""
@@ -368,12 +387,13 @@ final class Pipeline {
     }
 
     /// The watched video's current playback position.
-    func pageTime(_ t: Double) {
+    func pageTime(_ t: Double, key: String?) {
         pageNow = t
+        activeKey = key
         refreshPageCaption()
     }
 
-    private func process(file: Data, offset: Double, feeder: AnalyzerFeeder) async {
+    private func process(file: Data, offset: Double, key: String, feeder: AnalyzerFeeder) async {
         let startedEpoch = epoch
         do {
             let decoded = try await decodePageFragment(file)
@@ -381,15 +401,17 @@ final class Pipeline {
             let duration = Double(decoded.pcm.count / 2) / AudioBridge.sampleRate
             guard duration > 0 else { return }
             let mediaStart = decoded.start + offset
-            let key = Int((mediaStart * 10).rounded())
-            guard !processed.contains(key) else { return }
-            processed.insert(key)
-            mapping.append((fedSeconds, mediaStart, duration, epoch))
+            let seen = "\(key)@\(Int((mediaStart * 10).rounded()))"
+            guard !processed.contains(seen) else { return }
+            processed.insert(seen)
+            pageKeys.insert(key)
+            lastFedKey = key
+            mapping.append((fedSeconds, mediaStart, duration, epoch, key))
             if mapping.count > 4000 { mapping.removeFirst(mapping.count - 4000) }
             fedSeconds += duration
             pageSeconds += duration
             pageFragments += 1
-            pageInfo = "\(pageFragments) đoạn · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))–\(Int(mediaStart + duration))"
+            pageInfo = "\(pageKeys.count) luồng · \(pageFragments) đoạn · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))–\(Int(mediaStart + duration))"
             meter.note(decoded.pcm)
             var i = 0
             while i < decoded.pcm.count {
@@ -403,17 +425,20 @@ final class Pipeline {
     }
 
     /// Media time for a moment on the recognizer's timeline, if that audio belongs to the current video.
-    private func mediaTime(forAnalyzerTime t: Double) -> Double? {
+    private func mediaTime(forAnalyzerTime t: Double) -> (time: Double, key: String)? {
         guard let entry = mapping.last(where: { $0.analyzerStart <= t + 0.001 }), entry.epoch == epoch else { return nil }
-        return entry.mediaStart + min(t - entry.analyzerStart, entry.duration)
+        return (entry.mediaStart + min(t - entry.analyzerStart, entry.duration), entry.key)
     }
 
     private func addCue(text: String, range: CMTimeRange) {
         let a0 = range.start.seconds, a1 = range.end.seconds
-        guard a0.isFinite, a1.isFinite, let start = mediaTime(forAnalyzerTime: a0) else { return }
-        let end = max(mediaTime(forAnalyzerTime: max(a0, a1 - 0.01)) ?? start, start + 0.5)
+        guard a0.isFinite, a1.isFinite, let from = mediaTime(forAnalyzerTime: a0) else { return }
+        let start = from.time
+        // A sentence that runs into another stream ends where its own stream's audio ended.
+        let to = mediaTime(forAnalyzerTime: max(a0, a1 - 0.01))
+        let end = max(to?.key == from.key ? to!.time : start, start + 0.5)
         nextCueID += 1
-        let cue = Cue(id: nextCueID, start: start, end: end, text: text, translated: nil)
+        let cue = Cue(id: nextCueID, key: from.key, start: start, end: end, text: text, translated: nil)
         cues.append(cue)
         if cues.count > 3000 { cues.removeFirst(cues.count - 3000) }
         cueCount = cues.count
@@ -428,9 +453,7 @@ final class Pipeline {
     /// Show the cue that belongs to the video's current position.
     private func refreshPageCaption() {
         guard audioSource == .page, status == .listening else { return }
-        let now = pageNow
-        let current = cues.filter { $0.start <= now + 0.2 }.max { $0.start < $1.start }
-        if let current, now < current.end + 2.5 {
+        if let current = captionCue(cues, at: pageNow, key: activeKey ?? lastFedKey) {
             originalText = current.text
             translatedText = current.translated ?? ""
         } else {

@@ -194,13 +194,13 @@ struct ContentView: View {
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
         .onAppear {
-            web.audio.sink = { file, offset in
+            web.audio.sink = { file, offset, key in
                 guard pipeline.acceptsPageAudio else { return false }
-                pipeline.ingestPageFragment(file, offset: offset)
+                pipeline.ingestPageFragment(file, offset: offset, key: key)
                 return true
             }
-            web.audio.onTime = { pipeline.pageTime($0) }
-            web.audio.onNewBuffer = { pipeline.resetPage() }
+            web.audio.onTime = { pipeline.pageTime($0, key: $1) }
+            web.audio.onReset = { pipeline.resetPage() }
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: web.probe, message: message, start: start, stop: stop)

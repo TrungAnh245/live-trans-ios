@@ -111,13 +111,16 @@ func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double)
 @MainActor
 final class PageAudioBridge: NSObject, WKScriptMessageHandler {
     /// Gives a finished fragment to the pipeline. Returns false when the pipeline is not listening yet.
-    var sink: ((Data, Double) -> Bool)?
-    var onTime: ((Double) -> Void)?
-    var onNewBuffer: (() -> Void)?
+    /// Arguments: fragment file, timestamp offset, stream key.
+    var sink: ((Data, Double, String) -> Bool)?
+    /// Playback position, and the key of the playing video's audio stream when the page could tell.
+    var onTime: ((Double, String?) -> Void)?
+    /// The browser left the page.
+    var onReset: (() -> Void)?
 
     private var assemblers: [String: FragmentAssembler] = [:]
     /// Fragments that arrived before the user pressed Start, replayed by `drain()`.
-    private var waiting: [(file: Data, offset: Double)] = []
+    private var waiting: [(file: Data, offset: Double, key: String)] = []
     private let maxWaiting = 60
 
     func install(in controller: WKUserContentController) {
@@ -127,34 +130,35 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
     func reset() {
         assemblers = [:]
         waiting = []
+        onReset?()
     }
 
     func drain() {
         let items = waiting
         waiting = []
-        for item in items { deliver(item.file, item.offset) }
+        for item in items { deliver(item.file, item.offset, item.key) }
     }
 
-    private func deliver(_ file: Data, _ offset: Double) {
-        if sink?(file, offset) != true {
-            waiting.append((file, offset))
+    private func deliver(_ file: Data, _ offset: Double, _ key: String) {
+        if sink?(file, offset, key) != true {
+            waiting.append((file, offset, key))
             if waiting.count > maxWaiting { waiting.removeFirst(waiting.count - maxWaiting) }
         }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let kind = body["kind"] as? String else { return }
+        let host = message.frameInfo.request.url?.host ?? ""
         if kind == "time" {
-            if let t = (body["t"] as? NSNumber)?.doubleValue { onTime?(t) }
+            let id = (body["id"] as? NSNumber)?.intValue ?? 0
+            if let t = (body["t"] as? NSNumber)?.doubleValue { onTime?(t, id > 0 ? "\(host)#\(id)" : nil) }
             return
         }
-        let host = message.frameInfo.request.url?.host ?? ""
         let key = "\(host)#\((body["id"] as? NSNumber)?.intValue ?? 0)"
         switch kind {
         case "new":
+            // A page often opens several streams (ad, previews, the real video): they are kept apart by key.
             assemblers[key] = FragmentAssembler()
-            waiting = []
-            onNewBuffer?()
         case "abort":
             assemblers[key]?.reset()
         case "append":
@@ -163,7 +167,7 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
             var assembler = assemblers[key] ?? FragmentAssembler()
             let files = assembler.append(data)
             assemblers[key] = assembler
-            for file in files { deliver(file, offset) }
+            for file in files { deliver(file, offset, key) }
         default:
             break
         }

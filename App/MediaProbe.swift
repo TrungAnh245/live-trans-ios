@@ -69,7 +69,7 @@ let mediaProbeScript = #"""
         if (!stats.mse[sb.__lcMime]) stats.mse[sb.__lcMime] = { bytes: 0, appends: 0 };
         sb.__lcId = ++nextId;
         sb.__lcAudio = isAudio(mime);
-        if (sb.__lcAudio) send({ kind: "new", id: sb.__lcId, mime: sb.__lcMime });
+        if (sb.__lcAudio) { this.__lcAudioId = sb.__lcId; send({ kind: "new", id: sb.__lcId, mime: sb.__lcMime }); }
       } catch (e) {}
       return sb;
     };
@@ -110,6 +110,23 @@ let mediaProbeScript = #"""
   hookBuffer(window.SourceBuffer);
   hookBuffer(window.ManagedSourceBuffer);
 
+  // Remember which media source each blob: address stands for, to know which stream a playing video uses.
+  var sources = {};
+  try {
+    var origCreate = URL.createObjectURL;
+    URL.createObjectURL = function (obj) {
+      var url = origCreate.apply(this, arguments);
+      try { if (obj && typeof obj.addSourceBuffer === "function") sources[url] = obj; } catch (e) {}
+      return url;
+    };
+  } catch (e) {}
+  function audioIdOf(el) {
+    try {
+      var ms = (el.srcObject && typeof el.srcObject.addSourceBuffer === "function") ? el.srcObject : sources[el.currentSrc || el.src];
+      return (ms && ms.__lcAudioId) || 0;
+    } catch (e) { return 0; }
+  }
+
   if (window.fetch) {
     var origFetch = window.fetch;
     window.fetch = function (input) {
@@ -146,9 +163,15 @@ let mediaProbeScript = #"""
   setInterval(function () {
     try {
       var els = document.querySelectorAll("video");
-      var pick = null;
-      for (var i = 0; i < els.length; i++) { if (!els[i].paused) { pick = els[i]; break; } }
-      if (pick) send({ kind: "time", t: pick.currentTime });
+      var pick = null, best = -1;
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.paused) continue;
+        // Prefer the video whose sound the viewer hears and whose stream we know.
+        var score = (audioIdOf(el) ? 2 : 0) + (el.muted || el.volume === 0 ? 0 : 1);
+        if (score > best) { best = score; pick = el; }
+      }
+      if (pick) send({ kind: "time", t: pick.currentTime, id: audioIdOf(pick) });
     } catch (e) {}
   }, 250);
 })();
