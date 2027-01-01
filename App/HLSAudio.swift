@@ -396,9 +396,26 @@ final class HLSAudio {
         session.invalidateAndCancel()
     }
 
-    func fetch(_ url: URL, length: Int? = nil, offset: Int = 0) async throws -> (data: Data, response: HTTPURLResponse?) {
+    /// Different servers of one stream expect different request headers, so a refused segment is asked for
+    /// again in another style: 0 = like the page's scripts, 1 = like the system player, 2 = bare.
+    static let styleCount = 3
+
+    private func headers(style: Int) -> [String: String] {
+        switch style {
+        case 1:
+            var h = ["User-Agent": "AppleCoreMedia/1.0.0.23A000 (iPhone; U; CPU OS 26_0 like Mac OS X; en_us)", "Accept": "*/*"]
+            if let referer = headers["Referer"] { h["Referer"] = referer }
+            return h
+        case 2:
+            return headers["User-Agent"].map { ["User-Agent": $0] } ?? [:]
+        default:
+            return headers
+        }
+    }
+
+    func fetch(_ url: URL, length: Int? = nil, offset: Int = 0, style: Int = 0) async throws -> (data: Data, response: HTTPURLResponse?) {
         var request = URLRequest(url: url)
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        for (name, value) in headers(style: style) { request.setValue(value, forHTTPHeaderField: name) }
         if let length { request.setValue("bytes=\(offset)-\(offset + length - 1)", forHTTPHeaderField: "Range") }
         let (data, response) = try await session.data(for: request)
         let http = response as? HTTPURLResponse
@@ -448,6 +465,7 @@ final class HLSAudio {
                 initData = try await fetch(mapURL, length: media.mapRangeLength, offset: media.mapRangeOffset ?? 0).data
             }
             var keys: [String: Data] = [:]
+            var styleForHost: [String: Int] = [:]
             var done: Set<Int> = []
             var next: Int?
             var failures = 0
@@ -472,12 +490,19 @@ final class HLSAudio {
                 let segment = segments[i]
                 next = i + 1
                 done.insert(i)
+                guard let segmentURL = URL(string: segment.uri, relativeTo: url)?.absoluteURL else { continue }
+                let host = segmentURL.host ?? "?"
+                let first = styleForHost[host] ?? 0
+                let styles = [first] + (0..<Self.styleCount).filter { $0 != first }
                 var attempt = 0
                 while !Task.isCancelled {
+                  let style = styles[attempt]
                   attempt += 1
+                  var answer = "-"
                   do {
-                    guard let segmentURL = URL(string: segment.uri, relativeTo: url)?.absoluteURL else { throw HLSError.noAudio }
-                    var data = try await fetch(segmentURL, length: segment.rangeLength, offset: segment.rangeOffset ?? 0).data
+                    let got = try await fetch(segmentURL, length: segment.rangeLength, offset: segment.rangeOffset ?? 0, style: style)
+                    answer = "status=\(got.response?.statusCode ?? 0) type=\(got.response?.value(forHTTPHeaderField: "Content-Type") ?? "-")"
+                    var data = got.data
                     if let keyURI = segment.keyURI {
                         if keys[keyURI] == nil, let keyURL = URL(string: keyURI, relativeTo: url)?.absoluteURL {
                             keys[keyURI] = try await fetch(keyURL).data
@@ -495,16 +520,16 @@ final class HLSAudio {
                     let pcm = try await decodeHLSSegment(data, initData: initData)
                     guard !Task.isCancelled else { return }
                     failures = 0
+                    if styleForHost[host] != style {
+                        styleForHost[host] = style
+                        rlog("hls host \(host) answers style \(style)")
+                    }
                     rlog(String(format: "hls segment %d at %.2f dur=%.2f bytes=%d decoded=%.2fs", i, segment.start, segment.duration, bytes, Double(pcm.count / 2) / AudioBridge.sampleRate))
                     onAudio?(pcm, segment.start)
                     break
                   } catch {
-                    rlog("hls segment \(i) try \(attempt) error: \(error)")
-                    // The same segment often arrives fine a moment later.
-                    if attempt < 3 {
-                        try? await Task.sleep(for: .milliseconds(700))
-                        continue
-                    }
+                    rlog("hls segment \(i) host=\(host) style=\(style) \(answer) error: \(error)")
+                    if attempt < styles.count { continue }
                     failures += 1
                     if failures >= 8 {
                         rlog("hls: giving up after repeated errors")
