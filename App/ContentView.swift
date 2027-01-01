@@ -24,7 +24,7 @@ struct CaptionBar: View {
         case .needsLanguagePack(let name): return "Đang tải gói nhận dạng \(name)…"
         case .error(let e): return "Lỗi: \(e)"
         case .listening:
-            if !pipeline.audioActive { return "Chưa có âm thanh. Mở ⚙ và bật phát sóng màn hình." }
+            if !pipeline.audioActive { return "Chưa có âm thanh. Phát video, hoặc mở ⚙ để xem trạng thái." }
             return pipeline.originalText.isEmpty ? "đang nghe…" : nil
         }
     }
@@ -63,6 +63,7 @@ struct SettingsSheet: View {
     let pipeline: Pipeline
     @Binding var source: SourceLanguage
     @Binding var target: TargetLanguage
+    @Binding var audioSource: AudioSource
     let message: String?
     let start: () -> Void
     let stop: () -> Void
@@ -83,20 +84,34 @@ struct SettingsSheet: View {
                 }
                 .disabled(running)
 
-                Section("Điều khiển") {
-                    Button(running ? "Dừng" : "1. Bắt đầu nghe") { running ? stop() : start() }
-                    HStack {
-                        Text("2. Bắt đầu phát sóng màn hình")
-                        Spacer()
-                        BroadcastPicker().frame(width: 60, height: 60)
+                Section("Nguồn âm thanh") {
+                    Picker("Nguồn", selection: $audioSource) {
+                        ForEach(AudioSource.allCases, id: \.self) { Text($0.displayName).tag($0) }
                     }
-                    Text("3. Đóng bảng này và phát video trên trang web. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
+                    .pickerStyle(.segmented)
+                    Text(audioSource == .inApp
+                         ? "Thu tiếng của trang web ngay trong app. iOS sẽ hỏi quyền ghi màn hình khi bắt đầu."
+                         : "Dùng khi cách \"Trong app\" không thu được tiếng. Cần bấm bắt đầu phát sóng.")
+                        .font(.footnote)
+                }
+                .disabled(running)
+
+                Section("Điều khiển") {
+                    Button(running ? "Dừng" : "Bắt đầu nghe") { running ? stop() : start() }
+                    if audioSource == .broadcast {
+                        HStack {
+                            Text("Bắt đầu phát sóng màn hình")
+                            Spacer()
+                            BroadcastPicker().frame(width: 60, height: 60)
+                        }
+                    }
+                    Text("Đóng bảng này và phát video trên trang web. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
                         .font(.footnote)
                 }
 
                 Section("Trạng thái") {
                     Text(statusText)
-                    Text("Âm thanh: \(pipeline.audioActive ? "đang nhận" : "chưa có") · gói: \(pipeline.stats.chunks) · mất: \(pipeline.stats.dropped)")
+                    Text("Âm thanh: \(pipeline.audioActive ? "đang nhận" : "chưa có") · gói: \(pipeline.stats.chunks) · mất: \(pipeline.stats.dropped) · mức: \(pipeline.audioPeak)")
                         .font(.footnote.monospacedDigit())
                     Text("Dịch: \(pipeline.translationInfo) · gửi: \(pipeline.translationsRequested) · xong: \(pipeline.translationsDone)")
                         .font(.footnote.monospacedDigit())
@@ -127,6 +142,7 @@ struct ContentView: View {
     @State private var web = WebModel()
     @State private var source: SourceLanguage = .english
     @State private var target: TargetLanguage = .vietnamese
+    @State private var audioSource: AudioSource = .inApp
     @State private var config: TranslationSession.Configuration?
     @State private var message: String?
     @State private var showSettings = true
@@ -138,7 +154,7 @@ struct ContentView: View {
                 .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(pipeline: pipeline, source: $source, target: $target, message: message, start: start, stop: stop)
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, message: message, start: start, stop: stop)
         }
         .translationTask(config) { session in
             let stream = pipeline.makeTranslationStream()
@@ -197,7 +213,8 @@ struct ContentView: View {
             return
         }
         config = TranslationSession.Configuration(source: pair.source.translationLanguage, target: pair.target.translationLanguage)
-        Task { await pipeline.start(pair: pair) }
+        let audioSource = audioSource
+        Task { await pipeline.start(pair: pair, audioSource: audioSource) }
     }
 
     private func stop() {
