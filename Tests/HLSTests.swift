@@ -89,10 +89,24 @@ final class TSDemuxTests: XCTestCase {
 }
 
 final class AESTests: XCTestCase {
-    func test_decryptsKnownBlock() {
-        // AES-128-CBC of sixteen 0x10 bytes (one block of padding only) decrypts to empty data.
-        let key = Data([UInt8](repeating: 0, count: 16)), iv = Data([UInt8](repeating: 0, count: 16))
-        XCTAssertNil(aes128CBCDecrypt(Data([1, 2, 3]), key: key, iv: iv))
-        XCTAssertNil(aes128CBCDecrypt(Data(count: 16), key: Data(count: 3), iv: iv))
+    private func bytes(_ hex: String) -> Data {
+        var out: [UInt8] = []
+        var rest = Substring(hex)
+        while rest.count >= 2 {
+            out.append(UInt8(rest.prefix(2), radix: 16)!)
+            rest = rest.dropFirst(2)
+        }
+        return Data(out)
+    }
+
+    func test_decryptsAKnownMessage() {
+        // Made with: openssl enc -aes-128-cbc -K 000102…0f -iv 0f0e0d…00
+        let clear = aes128CBCDecrypt(bytes("7489e0ff37e2516488c0cceb0018ab04f456fa223c11ddced3683d55599268b3"),
+                                     key: bytes("000102030405060708090a0b0c0d0e0f"), iv: bytes("0f0e0d0c0b0a09080706050403020100"))
+        XCTAssertEqual(clear.map { String(decoding: $0, as: UTF8.self) }, "hello hls segment")
+    }
+
+    func test_wrongKeyLengthGivesNil() {
+        XCTAssertNil(aes128CBCDecrypt(Data(count: 16), key: Data(count: 3), iv: Data(count: 16)))
     }
 }
