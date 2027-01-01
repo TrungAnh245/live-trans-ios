@@ -227,6 +227,7 @@ final class Pipeline {
                 do {
                     let response = try await session.translate(job.text)
                     self.translationPendingSince = nil
+                    rlog("translated cue=\(job.cueID ?? 0) \"\(response.targetText)\"")
                     if let id = job.cueID {
                         if let index = self.cues.firstIndex(where: { $0.id == id }) { self.cues[index].translated = response.targetText }
                         self.translationsDone += 1
@@ -238,6 +239,7 @@ final class Pipeline {
                 } catch {
                     self.translationPendingSince = nil
                     self.translationInfo = "dịch lỗi: \(error.localizedDescription)"
+                    rlog("translate error: \(error)")
                 }
             }
         }
@@ -277,6 +279,7 @@ final class Pipeline {
                     }
                 } catch {
                     self?.status = .error("Nhận dạng lỗi: \(error.localizedDescription)")
+                    rlog("recognizer error: \(error)")
                 }
             }
 
@@ -306,11 +309,13 @@ final class Pipeline {
             lastChunkChangeAt = .now
             startTicking()
             status = .listening
+            rlog("start source=\(audioSource) pair=\(pair.source)->\(pair.target) analyzerFormat=\(format)")
             currentPair = pair
             await setUpTranslation(pair: pair)
         } catch {
             stop()
             status = .error(error.localizedDescription)
+            rlog("start error: \(error)")
         }
     }
 
@@ -372,6 +377,7 @@ final class Pipeline {
 
     /// The browser went to another page: its streams are gone, so earlier cues no longer apply.
     func resetPage() {
+        rlog("resetPage (navigation)")
         epoch += 1
         cues = []
         cueCount = 0
@@ -399,10 +405,11 @@ final class Pipeline {
             let decoded = try await decodePageFragment(file)
             guard startedEpoch == epoch, status == .listening else { return }
             let duration = Double(decoded.pcm.count / 2) / AudioBridge.sampleRate
+            rlog(String(format: "fragment key=%@ bytes=%d pts=%.3f offset=%.3f dur=%.3f fed=%.3f", key, file.count, decoded.start, offset, duration, fedSeconds))
             guard duration > 0 else { return }
             let mediaStart = decoded.start + offset
             let seen = "\(key)@\(Int((mediaStart * 10).rounded()))"
-            guard !processed.contains(seen) else { return }
+            guard !processed.contains(seen) else { rlog("fragment skipped (already seen) \(seen)"); return }
             processed.insert(seen)
             pageKeys.insert(key)
             lastFedKey = key
@@ -421,6 +428,7 @@ final class Pipeline {
             }
         } catch {
             pageInfo = "giải mã lỗi: \(error.localizedDescription)"
+            rlog("decode error key=\(key) bytes=\(file.count): \(error)")
         }
     }
 
@@ -432,7 +440,10 @@ final class Pipeline {
 
     private func addCue(text: String, range: CMTimeRange) {
         let a0 = range.start.seconds, a1 = range.end.seconds
-        guard a0.isFinite, a1.isFinite, let from = mediaTime(forAnalyzerTime: a0) else { return }
+        guard a0.isFinite, a1.isFinite, let from = mediaTime(forAnalyzerTime: a0) else {
+            rlog("final dropped (no mapping) range=\(a0)-\(a1) \"\(text)\"")
+            return
+        }
         let start = from.time
         // A sentence that runs into another stream ends where its own stream's audio ended.
         let to = mediaTime(forAnalyzerTime: max(a0, a1 - 0.01))
@@ -440,6 +451,7 @@ final class Pipeline {
         nextCueID += 1
         let cue = Cue(id: nextCueID, key: from.key, start: start, end: end, text: text, translated: nil)
         cues.append(cue)
+        rlog(String(format: "cue id=%d key=%@ media=%.2f-%.2f analyzer=%.2f-%.2f \"%@\"", cue.id, cue.key, start, end, a0, a1, text))
         if cues.count > 3000 { cues.removeFirst(cues.count - 3000) }
         cueCount = cues.count
         stats.lastCaptionAt = .now
@@ -464,6 +476,7 @@ final class Pipeline {
 
     private func handle(text: String, isFinal: Bool, range: CMTimeRange) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFinal { rlog(String(format: "final range=%.2f-%.2f \"%@\"", range.start.seconds, range.end.seconds, trimmed)) }
         guard !trimmed.isEmpty else { return }
         if audioSource == .page {
             // Page audio is recognized ahead of playback: only finished sentences become cues.
@@ -503,6 +516,7 @@ final class Pipeline {
                     self.lastChunkChangeAt = now
                 }
                 self.audioActive = now.timeIntervalSince(self.lastChunkChangeAt) < 3
+                rlog(String(format: "tick t=%.2f active=%@ lastFed=%@ chunks=%d peak=%d cues=%d tr=%d/%d shown=\"%@\" | \"%@\"", self.pageNow, self.activeKey ?? "-", self.lastFedKey ?? "-", s.chunks, m.peak, self.cues.count, self.translationsDone, self.translationsRequested, self.originalText, self.translatedText))
                 if self.audioSource == .broadcast, let last = self.stats.lastCaptionAt, now.timeIntervalSince(last) > 5 {
                     self.originalText = ""
                     self.translatedText = ""

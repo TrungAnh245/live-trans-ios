@@ -159,14 +159,17 @@ final class PageAudioBridge: NSObject, WKScriptMessageHandler {
         case "new":
             // A page often opens several streams (ad, previews, the real video): they are kept apart by key.
             assemblers[key] = FragmentAssembler()
+            rlog("new audio buffer key=\(key) mime=\(body["mime"] as? String ?? "?")")
         case "abort":
             assemblers[key]?.reset()
+            rlog("abort key=\(key)")
         case "append":
             guard let b64 = body["data"] as? String, let data = Data(base64Encoded: b64) else { return }
             let offset = (body["offset"] as? NSNumber)?.doubleValue ?? 0
             var assembler = assemblers[key] ?? FragmentAssembler()
             let files = assembler.append(data)
             assemblers[key] = assembler
+            rlog("append key=\(key) bytes=\(data.count) offset=\(offset) -> \(files.count) fragment(s)")
             for file in files { deliver(file, offset, key) }
         default:
             break

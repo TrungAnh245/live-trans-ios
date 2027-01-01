@@ -236,6 +236,10 @@ final class MediaProbe: NSObject, WKScriptMessageHandler {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         let frame = root["frame"] as? String ?? "?"
         let hasMedia = !((root["media"] as? [Any]) ?? []).isEmpty || !((root["mse"] as? [String: Any]) ?? [:]).isEmpty
-        if hasMedia { frames[frame] = probeSummaryLines(fromJSON: json) }
+        if hasMedia {
+            let lines = probeSummaryLines(fromJSON: json)
+            if frames[frame] != lines { rlog("probe \(frame): " + lines.joined(separator: " ; ")) }
+            frames[frame] = lines
+        }
     }
 }

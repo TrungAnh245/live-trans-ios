@@ -143,6 +143,21 @@ struct SettingsSheet: View {
                     if let message { Text(message).foregroundStyle(.red) }
                 }
 
+                Section("Gửi log về máy tính") {
+                    TextField("Địa chỉ máy chủ log, ví dụ 100.x.x.x:48650", text: $logServer)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: logServer) { _, value in RemoteLog.shared.configure(address: value) }
+                    Button("Gửi thử") {
+                        logResult = "Đang gửi…"
+                        Task { logResult = await RemoteLog.shared.test(address: logServer) }
+                    }
+                    if let logResult { Text(logResult).font(.footnote) }
+                    Text("Để trống là tắt. Log gồm địa chỉ trang đang xem và chữ nhận dạng được.")
+                        .font(.footnote)
+                }
+
                 Section("Chẩn đoán trang web") {
                     if probe.frames.isEmpty {
                         Text("Chưa thấy video nào. Phát video trên trang rồi mở lại bảng này.").font(.footnote)
@@ -164,6 +179,9 @@ struct SettingsSheet: View {
             }
         }
     }
+
+    @AppStorage(RemoteLog.addressKey) private var logServer = ""
+    @State private var logResult: String?
 
     private var statusText: String {
         switch pipeline.status {
