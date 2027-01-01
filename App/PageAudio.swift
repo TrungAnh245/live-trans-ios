@@ -123,6 +123,14 @@ enum PageAudioError: LocalizedError {
     }
 }
 
+private func describe(_ error: Error?) -> String? {
+    guard let e = error as NSError? else { return nil }
+    var text = "\(e.localizedDescription) [\(e.domain) \(e.code)]"
+    if let u = e.userInfo[NSUnderlyingErrorKey] as? NSError { text += " <- [\(u.domain) \(u.code)]" }
+    if let reason = e.localizedFailureReason { text += " \(reason)" }
+    return text
+}
+
 /// Decodes one assembled MP4 fragment to 16 kHz mono Int16 PCM. `start` is the fragment's media time in seconds.
 func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double) {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
@@ -142,7 +150,7 @@ func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double)
     ]
     let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
     reader.add(output)
-    guard reader.startReading() else { throw PageAudioError.readFailed(reader.error?.localizedDescription ?? "không đọc được") }
+    guard reader.startReading() else { throw PageAudioError.readFailed(describe(reader.error) ?? "không đọc được") }
     var pcm = Data()
     var start: Double?
     while let sample = output.copyNextSampleBuffer() {
@@ -159,7 +167,7 @@ func decodePageFragment(_ file: Data) async throws -> (pcm: Data, start: Double)
         }
         if status == kCMBlockBufferNoErr { pcm.append(chunk) }
     }
-    if reader.status == .failed { throw PageAudioError.readFailed(reader.error?.localizedDescription ?? "đọc lỗi") }
+    if reader.status == .failed { throw PageAudioError.readFailed(describe(reader.error) ?? "đọc lỗi") }
     // The reader's own timestamps start at zero for each file; the boxes hold the real position.
     return (pcm, mp4FragmentStart(file) ?? start ?? 0)
 }

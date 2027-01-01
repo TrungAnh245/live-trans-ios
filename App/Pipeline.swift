@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Observation
 import Speech
 import Translation
@@ -34,6 +35,30 @@ func captionCue(_ cues: [Cue], at now: Double, key: String?) -> Cue? {
     let current = cues.filter { (key == nil || $0.key == key) && $0.start <= now + 0.2 }.max { $0.start < $1.start }
     guard let current, now < current.end + 2.5 else { return nil }
     return current
+}
+
+/// Tells when a page feeds the same audio again through a new stream (players reopen their stream while
+/// the same video keeps playing), so the new stream is treated as the old one instead of being heard twice.
+struct StreamAliases {
+    private var owners: [String: String] = [:]
+    private var aliases: [String: String] = [:]
+
+    /// The stream this one stands for (itself when it is not a repeat).
+    func canonical(_ key: String) -> String { aliases[key] ?? key }
+
+    /// Note a fragment of `key`, identified by its content and media time. Returns the stream `key` was just
+    /// found to repeat, if any: the caller then moves what it stored under `key` to that stream.
+    mutating func note(key: String, contentID: String) -> String? {
+        let current = canonical(key)
+        if let owner = owners[contentID] {
+            guard owner != current, aliases[key] == nil else { return nil }
+            aliases[key] = owner
+            for (id, k) in owners where k == key { owners[id] = owner }
+            return owner
+        }
+        owners[contentID] = current
+        return nil
+    }
 }
 
 private struct TranslationJob {
@@ -157,6 +182,8 @@ final class Pipeline {
     @ObservationIgnored private var activeKey: String?
     @ObservationIgnored private var lastFedKey: String?
     @ObservationIgnored private var pageKeys: Set<String> = []
+    @ObservationIgnored private var streams = StreamAliases()
+    @ObservationIgnored private var dumpedKeys: Set<String> = []
     @ObservationIgnored private var pageSeconds = 0.0
     @ObservationIgnored private var fragmentContinuation: AsyncStream<(Data, Double, String)>.Continuation?
     @ObservationIgnored private var decodeTask: Task<Void, Never>?
@@ -337,6 +364,7 @@ final class Pipeline {
         mapping = []
         processed = []
         pageKeys = []
+        streams = StreamAliases()
         activeKey = nil
         lastFedKey = nil
         fedSeconds = 0
@@ -383,6 +411,8 @@ final class Pipeline {
         cueCount = 0
         processed = []
         pageKeys = []
+        streams = StreamAliases()
+        dumpedKeys = []
         activeKey = nil
         lastFedKey = nil
         pageNow = 0
@@ -395,12 +425,31 @@ final class Pipeline {
     /// The watched video's current playback position.
     func pageTime(_ t: Double, key: String?) {
         pageNow = t
-        activeKey = key
+        activeKey = key.map { streams.canonical($0) }
         refreshPageCaption()
     }
 
-    private func process(file: Data, offset: Double, key: String, feeder: AnalyzerFeeder) async {
+    private func process(file: Data, offset: Double, key rawKey: String, feeder: AnalyzerFeeder) async {
         let startedEpoch = epoch
+        var key = streams.canonical(rawKey)
+        if let boxStart = mp4FragmentStart(file) {
+            // Known position: spot repeats before spending time on decoding.
+            let tenth = Int(((boxStart + offset) * 10).rounded())
+            let digest = SHA256.hash(data: file).prefix(8).map { String(format: "%02x", $0) }.joined()
+            if let owner = streams.note(key: rawKey, contentID: "\(tenth)/\(digest)") {
+                rlog("stream \(rawKey) repeats \(owner): merged")
+                for i in cues.indices where cues[i].key == rawKey { cues[i].key = owner }
+                for i in mapping.indices where mapping[i].key == rawKey { mapping[i].key = owner }
+                pageKeys.remove(rawKey)
+                if activeKey == rawKey { activeKey = owner }
+                if lastFedKey == rawKey { lastFedKey = owner }
+                key = owner
+            }
+            if processed.contains("\(key)@\(tenth)") {
+                rlog("fragment skipped (already heard) \(key)@\(tenth)")
+                return
+            }
+        }
         do {
             let decoded = try await decodePageFragment(file)
             guard startedEpoch == epoch, status == .listening else { return }
@@ -429,6 +478,11 @@ final class Pipeline {
         } catch {
             pageInfo = "giải mã lỗi: \(error.localizedDescription)"
             rlog("decode error key=\(key) bytes=\(file.count): \(error)")
+            if !dumpedKeys.contains(key) {
+                // Once per stream: the start of the file (init segment + fragment header), to see why it cannot be read.
+                dumpedKeys.insert(key)
+                rlog("decode error dump key=\(key) head=\(file.prefix(6000).base64EncodedString())")
+            }
         }
     }
 
