@@ -239,6 +239,7 @@ struct ContentView: View {
             SettingsSheet(pipeline: pipeline, source: $source, target: $target, audioSource: $audioSource, launcher: launcher, probe: tab.probe, message: message, start: start, stop: stop)
         }
         .sheet(isPresented: $showTabs) { TabsSheet(browser: browser) }
+        .onChange(of: browser.blockPopups) { _, on in UserDefaults.standard.set(on, forKey: Browser.blockPopupsKey) }
         .sheet(item: $pagesKind) { kind in PagesSheet(browser: browser, kind: kind) }
         // Only used to download a missing translation pack; translating itself runs in Pipeline.
         .onChange(of: pipeline.needsTranslationDownload) { _, needed in
@@ -296,7 +297,9 @@ struct ContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineWidth: 1.5))
             }
             Menu {
-                Button { tab.loading ? tab.webView.stopLoading() : _ = tab.webView.reload() } label: {
+                Button {
+                    if tab.loading { tab.webView.stopLoading() } else { tab.webView.reload() }
+                } label: {
                     Label(tab.loading ? "Dừng tải" : "Tải lại", systemImage: tab.loading ? "xmark" : "arrow.clockwise")
                 }
                 Button { tab.webView.goForward() } label: { Label("Tiến", systemImage: "chevron.right") }

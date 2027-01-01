@@ -68,9 +68,8 @@ final class Browser {
     private(set) var tabs: [WebModel]
     private(set) var current: WebModel
     /// Windows opened by scripts (mostly adverts) are refused; links the user taps still open a new tab.
-    var blockPopups: Bool {
-        didSet { UserDefaults.standard.set(blockPopups, forKey: "blockPopups") }
-    }
+    var blockPopups: Bool
+    static let blockPopupsKey = "blockPopups"
     var blockedPopups = 0
     let bookmarks = PageStore(key: "bookmarks", limit: 500)
     let history = PageStore(key: "history", limit: 300)
@@ -80,7 +79,7 @@ final class Browser {
     @ObservationIgnored var onSwitch: (() -> Void)?
 
     init() {
-        blockPopups = UserDefaults.standard.object(forKey: "blockPopups") as? Bool ?? true
+        blockPopups = UserDefaults.standard.object(forKey: Self.blockPopupsKey) as? Bool ?? true
         let first = WebModel()
         tabs = [first]
         current = first
