@@ -177,7 +177,7 @@ let mediaProbeScript = #"""
         if (!msg.id && audible) {
           // A video played straight from a file address: the app fetches its sound itself.
           var s = pick.currentSrc || pick.src || "";
-          if (/^https?:/i.test(s) && kind(s) !== "m3u8") { msg.src = s; msg.ua = navigator.userAgent; }
+          if (/^https?:/i.test(s)) { msg.src = s; msg.ua = navigator.userAgent; }
         }
         send(msg);
       }

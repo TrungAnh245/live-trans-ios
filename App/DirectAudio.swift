@@ -101,6 +101,7 @@ final class DirectAudio {
     private let lead = 5.0
     private var source: DirectSource?
     private var player: AVPlayer?
+    private var hls: HLSAudio?
     private var statusWatch: NSKeyValueObservation?
     private var lastUpdate = Date.distantPast
     private var watchdog: Task<Void, Never>?
@@ -111,6 +112,10 @@ final class DirectAudio {
         lastUpdate = .now
         if self.source?.url != source.url {
             open(source, at: pageTime + lead)
+            return
+        }
+        if let hls {
+            hls.update(pageTime: pageTime)
             return
         }
         guard let player, player.currentItem?.status == .readyToPlay else { return }
@@ -127,6 +132,8 @@ final class DirectAudio {
         watchdog?.cancel()
         watchdog = nil
         statusWatch = nil
+        hls?.stop()
+        hls = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -142,17 +149,44 @@ final class DirectAudio {
         Task {
             let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
             guard mine == generation else { return }
+            // Look at the first bytes: an HLS playlist is text and is fetched piece by piece; anything else is played.
+            let key = source.key
+            let engine = HLSAudio(source: source, cookies: cookies)
+            engine.onAudio = { [weak self] pcm, start in
+                guard let self, mine == self.generation else { return }
+                self.onAudio?(pcm, start, key)
+            }
+            engine.update(pageTime: time - lead)
+            var looksLikeHLS = source.url.pathExtension.lowercased() == "m3u8"
+            do {
+                let head = try await engine.fetch(source.url, length: 2048)
+                let start = head.data.prefix(12)
+                if String(decoding: head.data.prefix(7), as: UTF8.self) == "#EXTM3U" { looksLikeHLS = true }
+                rlog("direct sniff status=\(head.response?.statusCode ?? 0) type=\(head.response?.value(forHTTPHeaderField: "Content-Type") ?? "-") head=\(start.map { String(format: "%02x", $0) }.joined()) hls=\(looksLikeHLS)")
+            } catch {
+                rlog("direct sniff error: \(error)")
+            }
+            guard mine == generation else { engine.stop(); return }
+            if looksLikeHLS {
+                hls = engine
+                engine.start(url: source.url)
+                return
+            }
             var headers: [String: String] = [:]
             if let referer = source.referer { headers["Referer"] = referer.absoluteString }
             if let agent = source.userAgent { headers["User-Agent"] = agent }
             let asset = AVURLAsset(url: source.url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers, AVURLAssetHTTPCookiesKey: cookies])
             do {
                 guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
-                    rlog("direct: no audio track")
+                    // Streams report no tracks up front: try it as a playlist before giving up.
+                    rlog("direct: no audio track, trying as a stream")
+                    guard mine == generation else { return }
+                    hls = engine
+                    engine.start(url: source.url)
                     return
                 }
                 guard mine == generation else { return }
-                let key = source.key
+                engine.stop()
                 let context = TapContext { [weak self] pcm, start in
                     guard let self, mine == self.generation else { return }
                     self.onAudio?(pcm, start, key)

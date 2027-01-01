@@ -453,9 +453,14 @@ final class Pipeline {
         if mapping.count > 4000 { mapping.removeFirst(mapping.count - 4000) }
         fedSeconds += duration
         pageSeconds += duration
-        pageInfo = "\(pageKeys.count) luồng · file trực tiếp · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))"
+        pageInfo = "\(pageKeys.count) luồng · tự tải · \(Int(pageSeconds)) giây · mới nhất: giây \(Int(mediaStart))"
         meter.note(pcm)
-        feeder.feed(pcm)
+        var i = 0
+        while i < pcm.count {
+            let end = min(i + 32000, pcm.count)
+            feeder.feed(pcm.subdata(in: i..<end))
+            i = end
+        }
     }
 
     private func process(file: Data, offset: Double, key rawKey: String, feeder: AnalyzerFeeder) async {
