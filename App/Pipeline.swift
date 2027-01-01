@@ -535,7 +535,8 @@ final class Pipeline {
         let start = from.time
         // A sentence that runs into another stream ends where its own stream's audio ended.
         let to = mediaTime(forAnalyzerTime: max(a0, a1 - 0.01))
-        let end = max(to?.key == from.key ? to!.time : start, start + 0.5)
+        // After a jump in the video the sentence's last audio can sit far away: never outlast the sentence's own length.
+        let end = min(max(to?.key == from.key ? to!.time : start, start + 0.5), start + max(a1 - a0, 0.5) + 0.5)
         nextCueID += 1
         let cue = Cue(id: nextCueID, key: from.key, start: start, end: end, text: text, translated: nil)
         cues.append(cue)
