@@ -71,7 +71,7 @@ func wrapCaption(_ text: String, maxLines: Int, maxCharsPerLine: Int) -> [String
 }
 
 struct CaptionRenderer {
-    static let size = CGSize(width: 640, height: 360)
+    static let size = CGSize(width: 640, height: 280)
 
     func render(original: String, translated: String) -> CVPixelBuffer? {
         let w = Int(Self.size.width), h = Int(Self.size.height)
@@ -98,19 +98,19 @@ struct CaptionRenderer {
         UIColor.black.setFill()
         UIRectFill(CGRect(origin: .zero, size: Self.size))
 
-        let origFont = UIFont.systemFont(ofSize: 24)
-        let transFont = UIFont.boldSystemFont(ofSize: 38)
-        let origLines = wrapCaption(original, maxLines: 2, maxCharsPerLine: 46)
-        let transLines = wrapCaption(translated, maxLines: 4, maxCharsPerLine: 28)
-        var y: CGFloat = 16
+        let origFont = UIFont.systemFont(ofSize: 30)
+        let transFont = UIFont.boldSystemFont(ofSize: 44)
+        let origLines = wrapCaption(original, maxLines: 2, maxCharsPerLine: 38)
+        let transLines = wrapCaption(translated, maxLines: 3, maxCharsPerLine: 24)
+        var y: CGFloat = 12
         for l in origLines {
             (l as NSString).draw(at: CGPoint(x: 20, y: y), withAttributes: [.font: origFont, .foregroundColor: UIColor.lightGray])
-            y += 32
+            y += 38
         }
-        y += 12
+        y += 8
         for l in transLines {
             (l as NSString).draw(at: CGPoint(x: 20, y: y), withAttributes: [.font: transFont, .foregroundColor: UIColor.white])
-            y += 48
+            y += 54
         }
         return buffer
     }

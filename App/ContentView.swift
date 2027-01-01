@@ -21,7 +21,6 @@ struct ContentView: View {
     @State private var target: TargetLanguage = .vietnamese
     @State private var config: TranslationSession.Configuration?
     @State private var message: String?
-    @State private var translationError: String?
 
     private var running: Bool { pipeline.status != .idle }
 
@@ -49,7 +48,7 @@ struct ContentView: View {
 
             Section("Phụ đề") {
                 CaptionLayerView(layer: pip.displayLayer)
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .aspectRatio(CaptionRenderer.size.width / CaptionRenderer.size.height, contentMode: .fit)
                 Text(pipeline.originalText.isEmpty ? "—" : pipeline.originalText).foregroundStyle(.secondary)
                 Text(pipeline.translatedText.isEmpty ? "—" : pipeline.translatedText).font(.title3.bold())
             }
@@ -62,24 +61,33 @@ struct ContentView: View {
                     Text("Đã chạy: \(Int(Date().timeIntervalSince(pipeline.stats.startedAt))) giây").font(.footnote.monospacedDigit())
                 }
                 if let message { Text(message).foregroundStyle(.red) }
-                if let translationError { Text(translationError).foregroundStyle(.red) }
+                Text("Dịch: \(pipeline.translationInfo) · gửi: \(pipeline.translationsRequested) · xong: \(pipeline.translationsDone)")
+                    .font(.footnote.monospacedDigit())
                 if let e = pip.lastError { Text(e).foregroundStyle(.red) }
             }
         }
         .translationTask(config) { session in
+            let stream = pipeline.makeTranslationStream()
+            let availability = await LanguageAvailability().status(from: source.translationLanguage, to: target.translationLanguage)
+            switch availability {
+            case .installed: pipeline.translationInfo = "gói dịch đã cài"
+            case .supported: pipeline.translationInfo = "gói dịch chưa tải, đang chờ tải…"
+            case .unsupported: pipeline.translationInfo = "cặp ngôn ngữ này máy không hỗ trợ dịch"
+            @unknown default: pipeline.translationInfo = "không rõ trạng thái gói dịch"
+            }
             do {
                 try await session.prepareTranslation()
-                translationError = nil
+                pipeline.translationInfo = "sẵn sàng"
             } catch {
-                translationError = "Chưa có gói dịch: \(error.localizedDescription)"
+                pipeline.translationInfo = "chuẩn bị lỗi: \(error.localizedDescription)"
             }
-            for await text in pipeline.translationStream {
+            for await text in stream {
                 do {
                     let response = try await session.translate(text)
                     pipeline.setTranslated(response.targetText, for: text)
-                    translationError = nil
+                    pipeline.translationInfo = "đang dịch"
                 } catch {
-                    translationError = "Dịch lỗi: \(error.localizedDescription)"
+                    pipeline.translationInfo = "dịch lỗi: \(error.localizedDescription)"
                 }
             }
         }

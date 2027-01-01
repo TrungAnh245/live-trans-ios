@@ -68,9 +68,12 @@ final class Pipeline {
     var audioActive = false
     var stats = SoakStats(startedAt: .now, lastCaptionAt: nil, chunks: 0, dropped: 0)
 
-    /// Texts waiting to be translated; consumed inside the SwiftUI translationTask.
-    @ObservationIgnored let translationStream: AsyncStream<String>
-    @ObservationIgnored private let translationContinuation: AsyncStream<String>.Continuation
+    /// Translation diagnostics shown in the status section.
+    var translationInfo = "chưa bắt đầu"
+    var translationsRequested = 0
+    var translationsDone = 0
+
+    @ObservationIgnored private var translationContinuation: AsyncStream<String>.Continuation?
 
     @ObservationIgnored private let receiver = AudioReceiver()
     @ObservationIgnored private var analyzer: SpeechAnalyzer?
@@ -82,8 +85,13 @@ final class Pipeline {
     @ObservationIgnored private var lastChunkCount = 0
     @ObservationIgnored private var lastChunkChangeAt = Date.distantPast
 
-    init() {
-        (translationStream, translationContinuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    /// A fresh stream of texts to translate for one run of the SwiftUI translationTask.
+    /// A stream dies when its consuming task is cancelled, so each run needs its own.
+    func makeTranslationStream() -> AsyncStream<String> {
+        translationContinuation?.finish()
+        let (stream, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        translationContinuation = continuation
+        return stream
     }
 
     func start(pair: LanguagePair) async {
@@ -125,6 +133,8 @@ final class Pipeline {
             receiver.onChunk = { data in feeder.feed(data) }
             try receiver.start()
             stats = SoakStats(startedAt: .now, lastCaptionAt: nil, chunks: 0, dropped: 0)
+            translationsRequested = 0
+            translationsDone = 0
             lastChunkCount = 0
             lastChunkChangeAt = .now
             startTicking()
@@ -157,6 +167,7 @@ final class Pipeline {
 
     func setTranslated(_ text: String, for source: String) {
         guard status == .listening else { return }
+        translationsDone += 1
         translatedText = text
     }
 
@@ -169,7 +180,10 @@ final class Pipeline {
         if isFinal || (trimmed != lastSent && now.timeIntervalSince(lastSentAt) >= 1.0) {
             lastSent = trimmed
             lastSentAt = now
-            translationContinuation.yield(trimmed)
+            if let translationContinuation {
+                translationsRequested += 1
+                translationContinuation.yield(trimmed)
+            }
         }
     }
 

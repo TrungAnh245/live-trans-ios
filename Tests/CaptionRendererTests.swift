@@ -23,7 +23,7 @@ final class CaptionRendererTests: XCTestCase {
     func test_render_returnsBufferOfExpectedSize() {
         let pb = CaptionRenderer().render(original: "hello", translated: "xin chào")
         XCTAssertNotNil(pb)
-        XCTAssertEqual(CVPixelBufferGetWidth(pb!), 640)
-        XCTAssertEqual(CVPixelBufferGetHeight(pb!), 360)
+        XCTAssertEqual(CVPixelBufferGetWidth(pb!), Int(CaptionRenderer.size.width))
+        XCTAssertEqual(CVPixelBufferGetHeight(pb!), Int(CaptionRenderer.size.height))
     }
 }
