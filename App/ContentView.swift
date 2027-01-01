@@ -13,58 +13,132 @@ struct BroadcastPicker: UIViewRepresentable {
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 }
 
-struct ContentView: View {
-    @State private var pipeline = Pipeline()
-    @State private var pip = CaptionPiP()
-    @State private var keepAlive = KeepAlive()
-    @State private var source: SourceLanguage = .english
-    @State private var target: TargetLanguage = .vietnamese
-    @State private var config: TranslationSession.Configuration?
-    @State private var message: String?
+/// Subtitles anchored to the bottom of the screen, over the web page.
+struct CaptionBar: View {
+    let pipeline: Pipeline
+
+    private var hint: String? {
+        switch pipeline.status {
+        case .idle: return nil
+        case .preparing: return "Đang chuẩn bị…"
+        case .needsLanguagePack(let name): return "Đang tải gói nhận dạng \(name)…"
+        case .error(let e): return "Lỗi: \(e)"
+        case .listening:
+            if !pipeline.audioActive { return "Chưa có âm thanh. Mở ⚙ và bật phát sóng màn hình." }
+            return pipeline.originalText.isEmpty ? "đang nghe…" : nil
+        }
+    }
+
+    var body: some View {
+        if pipeline.status != .idle {
+            VStack(spacing: 4) {
+                if let hint {
+                    Text(hint).font(.footnote).foregroundStyle(.white.opacity(0.8))
+                } else {
+                    Text(pipeline.originalText)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(2)
+                        .truncationMode(.head)
+                    if !pipeline.translatedText.isEmpty {
+                        Text(pipeline.translatedText)
+                            .font(.title3.bold())
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                            .truncationMode(.head)
+                    }
+                }
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.7))
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+struct SettingsSheet: View {
+    let pipeline: Pipeline
+    @Binding var source: SourceLanguage
+    @Binding var target: TargetLanguage
+    let message: String?
+    let start: () -> Void
+    let stop: () -> Void
+    @Environment(\.dismiss) private var dismiss
 
     private var running: Bool { pipeline.status != .idle }
 
     var body: some View {
-        Form {
-            Section("Ngôn ngữ") {
-                Picker("Âm thanh", selection: $source) {
-                    ForEach(SourceLanguage.allCases, id: \.self) { Text($0.displayName).tag($0) }
+        NavigationStack {
+            Form {
+                Section("Ngôn ngữ") {
+                    Picker("Âm thanh", selection: $source) {
+                        ForEach(SourceLanguage.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }
+                    Picker("Dịch sang", selection: $target) {
+                        ForEach(TargetLanguage.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }
                 }
-                Picker("Dịch sang", selection: $target) {
-                    ForEach(TargetLanguage.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                }
-            }
-            .disabled(running)
+                .disabled(running)
 
-            Section("Điều khiển") {
-                Button(running ? "Dừng" : "1. Bắt đầu nghe") { running ? stop() : start() }
-                HStack {
-                    Text("2. Bắt đầu phát sóng màn hình")
-                    Spacer()
-                    BroadcastPicker().frame(width: 60, height: 60)
+                Section("Điều khiển") {
+                    Button(running ? "Dừng" : "1. Bắt đầu nghe") { running ? stop() : start() }
+                    HStack {
+                        Text("2. Bắt đầu phát sóng màn hình")
+                        Spacer()
+                        BroadcastPicker().frame(width: 60, height: 60)
+                    }
+                    Text("3. Đóng bảng này và phát video trên trang web. Đừng bật toàn màn hình của video, phụ đề sẽ bị che.")
+                        .font(.footnote)
                 }
-                Text("3. Mở app video. Phụ đề nổi trong cửa sổ nhỏ.").font(.footnote)
-            }
 
-            Section("Phụ đề") {
-                CaptionLayerView(layer: pip.displayLayer)
-                    .aspectRatio(CaptionRenderer.size.width / CaptionRenderer.size.height, contentMode: .fit)
-                Text(pipeline.originalText.isEmpty ? "—" : pipeline.originalText).foregroundStyle(.secondary)
-                Text(pipeline.translatedText.isEmpty ? "—" : pipeline.translatedText).font(.title3.bold())
-            }
-
-            Section("Trạng thái") {
-                Text(statusText)
-                Text("Âm thanh: \(pipeline.audioActive ? "đang nhận" : "chưa có") · gói: \(pipeline.stats.chunks) · mất: \(pipeline.stats.dropped)")
-                    .font(.footnote.monospacedDigit())
-                if running {
-                    Text("Đã chạy: \(Int(Date().timeIntervalSince(pipeline.stats.startedAt))) giây").font(.footnote.monospacedDigit())
+                Section("Trạng thái") {
+                    Text(statusText)
+                    Text("Âm thanh: \(pipeline.audioActive ? "đang nhận" : "chưa có") · gói: \(pipeline.stats.chunks) · mất: \(pipeline.stats.dropped)")
+                        .font(.footnote.monospacedDigit())
+                    Text("Dịch: \(pipeline.translationInfo) · gửi: \(pipeline.translationsRequested) · xong: \(pipeline.translationsDone)")
+                        .font(.footnote.monospacedDigit())
+                    if let message { Text(message).foregroundStyle(.red) }
                 }
-                if let message { Text(message).foregroundStyle(.red) }
-                Text("Dịch: \(pipeline.translationInfo) · gửi: \(pipeline.translationsRequested) · xong: \(pipeline.translationsDone)")
-                    .font(.footnote.monospacedDigit())
-                if let e = pip.lastError { Text(e).foregroundStyle(.red) }
             }
+            .navigationTitle("LiveCaption")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } }
+            }
+        }
+    }
+
+    private var statusText: String {
+        switch pipeline.status {
+        case .idle: "Chưa chạy"
+        case .preparing: "Đang chuẩn bị…"
+        case .listening: "Đang nghe…"
+        case .needsLanguagePack(let name): "Đang tải gói nhận dạng \(name)…"
+        case .error(let e): "Lỗi: \(e)"
+        }
+    }
+}
+
+struct ContentView: View {
+    @State private var pipeline = Pipeline()
+    @State private var web = WebModel()
+    @State private var source: SourceLanguage = .english
+    @State private var target: TargetLanguage = .vietnamese
+    @State private var config: TranslationSession.Configuration?
+    @State private var message: String?
+    @State private var showSettings = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            addressBar
+            WebView(model: web)
+                .overlay(alignment: .bottom) { CaptionBar(pipeline: pipeline) }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(pipeline: pipeline, source: $source, target: $target, message: message, start: start, stop: stop)
         }
         .translationTask(config) { session in
             let stream = pipeline.makeTranslationStream()
@@ -93,14 +167,24 @@ struct ContentView: View {
         }
     }
 
-    private var statusText: String {
-        switch pipeline.status {
-        case .idle: "Chưa chạy"
-        case .preparing: "Đang chuẩn bị…"
-        case .listening: "Đang nghe…"
-        case .needsLanguagePack(let name): "Đang tải gói nhận dạng \(name)…"
-        case .error(let e): "Lỗi: \(e)"
+    private var addressBar: some View {
+        HStack(spacing: 10) {
+            Button { web.webView.goBack() } label: { Image(systemName: "chevron.left") }
+                .disabled(!web.canGoBack)
+            Button { web.webView.goForward() } label: { Image(systemName: "chevron.right") }
+                .disabled(!web.canGoForward)
+            TextField("Địa chỉ hoặc từ khóa", text: $web.addressText)
+                .textFieldStyle(.roundedBorder)
+                .keyboardType(.webSearch)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .onSubmit { web.go() }
+            Button { web.webView.reload() } label: { Image(systemName: "arrow.clockwise") }
+            Button { showSettings = true } label: { Image(systemName: "gearshape") }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
     }
 
     private func start() {
@@ -112,20 +196,12 @@ struct ContentView: View {
             message = "Ngôn ngữ âm thanh và ngôn ngữ dịch phải khác nhau"
             return
         }
-        do { try keepAlive.start() } catch { message = "Không bật được âm thanh nền: \(error.localizedDescription)" }
-        pip.textProvider = { [pipeline] in
-            let o = pipeline.originalText, t = pipeline.translatedText
-            return o.isEmpty && t.isEmpty ? ("", "đang nghe…") : (o, t)
-        }
-        pip.start()
         config = TranslationSession.Configuration(source: pair.source.translationLanguage, target: pair.target.translationLanguage)
         Task { await pipeline.start(pair: pair) }
     }
 
     private func stop() {
         pipeline.stop()
-        pip.stop()
-        keepAlive.stop()
         config = nil
     }
 }

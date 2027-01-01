@@ -63,3 +63,10 @@ Project layout, Swift concurrency details, IPC mechanism, sentence segmentation,
 - Free-account signing of an app with an extension + App Group may fail in some sideloaders.
 - Apple on-device recognition quality for ja/zh in noisy video audio is unproven.
 - PiP-for-text is a workaround, not a documented use; behaviour may differ by iOS version.
+
+## Change 2027-01-01: captions anchored at the bottom, video watched in-app (user decision)
+After trying the spike on device, the user rejected the floating PiP window: they want ordinary subtitles anchored at the bottom of the screen and only need video from the web. iOS does not allow drawing over other apps, so the app becomes a browser:
+- Main screen: address bar, web page (inline video playback), caption bar overlaid at the bottom (original small, translation large; touches pass through).
+- Audio capture stays on the ReplayKit broadcast extension (proven on the user's device). In-app capture without the broadcast step is a possible later simplification, untested.
+- PiP captions and background keep-alive are removed. Languages, start/stop, broadcast button and status move to a settings sheet.
+- Known limit: a video's native fullscreen player covers the caption bar.
