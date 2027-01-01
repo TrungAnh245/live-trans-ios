@@ -225,6 +225,41 @@ func tsSyncOffset(_ data: Data, searchLimit: Int = 2_000_000) -> Int? {
     }
 }
 
+/// One line describing transport-stream data, for the log when no audio could be taken from it.
+func tsSummary(_ ts: Data) -> String {
+    let b = [UInt8](ts)
+    var pids: [Int: Int] = [:]
+    var pmtPID: Int?
+    var types: [String] = []
+    var i = 0
+    while i + 188 <= b.count {
+        guard b[i] == 0x47 else { i += 1; continue }
+        let at = i
+        let end = at + 188
+        i = end
+        let pid = Int(b[at + 1] & 0x1F) << 8 | Int(b[at + 2])
+        pids[pid, default: 0] += 1
+        guard b[at + 1] & 0x40 != 0, (b[at + 3] >> 4) & 1 != 0, pid == 0 || pid == pmtPID else { continue }
+        var p = at + 4
+        if (b[at + 3] >> 4) & 2 != 0 { p += 1 + Int(b[at + 4]) }
+        guard p < end else { continue }
+        p += 1 + Int(b[p])
+        guard p + 12 <= end else { continue }
+        let sectionEnd = min(p + 3 + (Int(b[p + 1] & 0x0F) << 8 | Int(b[p + 2])) - 4, end)
+        if pid == 0 {
+            if p + 12 <= sectionEnd + 4 { pmtPID = Int(b[p + 10] & 0x1F) << 8 | Int(b[p + 11]) }
+        } else if types.isEmpty {
+            var q = p + 12 + (Int(b[p + 10] & 0x0F) << 8 | Int(b[p + 11]))
+            while q + 5 <= sectionEnd {
+                types.append(String(format: "0x%02x@%d", b[q], Int(b[q + 1] & 0x1F) << 8 | Int(b[q + 2])))
+                q += 5 + (Int(b[q + 3] & 0x0F) << 8 | Int(b[q + 4]))
+            }
+        }
+    }
+    let top = pids.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key)×\($0.value)" }.joined(separator: ",")
+    return "packets=\(pids.values.reduce(0, +)) pids=\(top) pmt=\(pmtPID.map(String.init) ?? "-") streams=\(types.joined(separator: ","))"
+}
+
 // MARK: Decoding
 
 enum HLSError: LocalizedError {
@@ -314,10 +349,11 @@ func decodeHLSSegment(_ segment: Data, initData: Data?) async throws -> Data {
         return try decodeAudioData(data, fileExtension: "mp3")
     }
     // A transport stream hidden behind another file's header.
-    if let offset = tsSyncOffset(data), let audio = demuxTSAudio(Data(data.dropFirst(offset))) {
-        return try decodeAudioData(audio.audio, fileExtension: audio.isMP3 ? "mp3" : "aac")
-    }
-    throw HLSError.unknownFormat(head.map { String(format: "%02x", $0) }.joined())
+    let hex = head.map { String(format: "%02x", $0) }.joined()
+    guard let offset = tsSyncOffset(data) else { throw HLSError.unknownFormat("\(hex) size=\(data.count) no packets found") }
+    let stream = Data(data.dropFirst(offset))
+    guard let audio = demuxTSAudio(stream) else { throw HLSError.unknownFormat("\(hex) size=\(data.count) packets at \(offset): \(tsSummary(stream))") }
+    return try decodeAudioData(audio.audio, fileExtension: audio.isMP3 ? "mp3" : "aac")
 }
 
 // MARK: Engine
@@ -436,7 +472,10 @@ final class HLSAudio {
                 let segment = segments[i]
                 next = i + 1
                 done.insert(i)
-                do {
+                var attempt = 0
+                while !Task.isCancelled {
+                  attempt += 1
+                  do {
                     guard let segmentURL = URL(string: segment.uri, relativeTo: url)?.absoluteURL else { throw HLSError.noAudio }
                     var data = try await fetch(segmentURL, length: segment.rangeLength, offset: segment.rangeOffset ?? 0).data
                     if let keyURI = segment.keyURI {
@@ -458,13 +497,21 @@ final class HLSAudio {
                     failures = 0
                     rlog(String(format: "hls segment %d at %.2f dur=%.2f bytes=%d decoded=%.2fs", i, segment.start, segment.duration, bytes, Double(pcm.count / 2) / AudioBridge.sampleRate))
                     onAudio?(pcm, segment.start)
-                } catch {
+                    break
+                  } catch {
+                    rlog("hls segment \(i) try \(attempt) error: \(error)")
+                    // The same segment often arrives fine a moment later.
+                    if attempt < 3 {
+                        try? await Task.sleep(for: .milliseconds(700))
+                        continue
+                    }
                     failures += 1
-                    rlog("hls segment \(i) error: \(error)")
-                    if failures >= 5 {
+                    if failures >= 8 {
                         rlog("hls: giving up after repeated errors")
                         return
                     }
+                    break
+                  }
                 }
             }
         } catch {
